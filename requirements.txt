@@ -1,0 +1,21 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+sqlalchemy>=2.0.30
+pydantic>=2.7.0
+pydantic-settings>=2.2.0
+python-multipart>=0.0.9
+python-dotenv>=1.0.0
+argon2-cffi>=23.1.0
+apscheduler>=3.10.4,<4.0.0
+opencv-python-headless>=4.9.0
+pillow>=10.3.0
+numpy>=1.24.0
+# CPU-only PyTorch for EasyOCR. Install the matching CPU wheels with:
+#   pip install torch==2.3.1+cpu torchvision==0.18.1+cpu --index-url https://download.pytorch.org/whl/cpu
+torch==2.3.1+cpu
+torchvision==0.18.1+cpu
+easyocr>=1.7.1
+email-validator>=2.1.0
+httpx>=0.27.0
+pytest>=8.2.0
+pyjwt[crypto]>=2.8.0

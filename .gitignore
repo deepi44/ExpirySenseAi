@@ -1,0 +1,29 @@
+# Secrets
+.env
+.venv/
+venv/
+env/
+
+# Runtime data
+expirysense.db
+*.db
+backups/
+*.sql
+uploads/
+!uploads/.gitkeep
+logs/
+*.log
+
+# Model caches / generated
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.easyocr/
+model_cache/
+*.onnx
+
+# Generated reports / OS
+reports_export/
+.DS_Store
+Thumbs.db
+.vscode/
