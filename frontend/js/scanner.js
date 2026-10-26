@@ -743,7 +743,7 @@
 
   container.innerHTML =
    '<form class="card stack" data-saveform>' +
-    '<h3>Verify and Save to Products</h3>' +
+    '<h3>' + (state.autoSaved ? 'Product Saved — Adjust or Update Details' : 'Verify and Save to Products') + '</h3>' +
     '<p class="muted small">Extracted name, category and batch are prefilled. Extraction confidence: <strong>' + (an.extraction_score || 0) + '/100</strong>. Correct any field before saving.</p>' +
 
     '<label for="save-name">Product Name *</label>' +
@@ -788,7 +788,7 @@
     '<p data-save-err class="form-error" role="alert" hidden></p>' +
 
     '<div class="row" style="margin-top: .6rem;">' +
-     '<button class="btn primary" type="submit" data-submitsave' + (canSave ? '' : ' disabled') + '>✓ Confirm & Save Product</button>' +
+     '<button class="btn primary" type="submit" data-submitsave' + (canSave ? '' : ' disabled') + '>' + (state.autoSaved ? '✓ Update Saved Product' : '✓ Confirm & Save Product') + '</button>' +
      '<button class="btn" type="button" data-discardsave>Discard Scan</button>' +
     '</div>' +
    '</form>';
@@ -941,7 +941,8 @@
     category_confirmed: true
    });
    A().toast(res.already_saved ? "Product already existed — linked to scan." : "Product auto-saved successfully!", "success");
-   resetState();
+   state.savedProductId = res.product_id;
+   state.productsLoaded = false;
    A().refreshBell();
    renderProducts(host);
    renderAlerts(host);
@@ -1467,6 +1468,7 @@
     state.imageUrls = res.image_urls || [];
     state.autoSaved = false;
     paintResult(page);
+    await autoSaveProduct(page, res);
     renderProducts(page);
     renderAlerts(page);
     A().toast("Scan complete: " + (res.status || "Evaluated") + " (" + res.trust_score + "/100).", "success");

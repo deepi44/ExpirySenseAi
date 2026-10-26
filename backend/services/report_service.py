@@ -91,7 +91,7 @@ def build_report(
         select(func.count(Scan.id)).where(*scan_clauses)
     ).scalar_one()
     trust_values = [p.trust_score for p in rows if p.trust_score is not None]
-    avg_trust = round(sum(trust_values) / len(trust_values), 1) if trust_values else 0
+    avg_trust = round(sum(trust_values) / len(trust_values), 1) if trust_values else None
 
     return {
         "generated_at": datetime.now(timezone.utc),

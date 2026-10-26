@@ -428,13 +428,16 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
         for cat in primary_categories
     ] if saved_total else []
 
+    valid_scores = [p.trust_score for p in all_products if p.trust_score is not None]
+    avg_trust = round(sum(valid_scores) / len(valid_scores), 1) if valid_scores else None
+
     # The dashboard intentionally shows aggregates and actionable inventory only.
     # Recent-scans / activity feed queries are not run; the legacy fields stay in
     # the response as empty lists so older clients keep working.
     return DashboardOut(
         total=len(active), safe=counts["SAFE"], expiring_soon=counts["EXPIRING_SOON"],
         expired=counts["EXPIRED"], verification_required=counts["VERIFICATION_REQUIRED"],
-        archived=archived, unread_notifications=unread,
+        archived=archived, unread_notifications=unread, avg_trust_score=avg_trust,
         upcoming_reminders=upcoming_reminders,
         active_products=[ProductOut.model_validate(p) for p in active],
         overdue_products=[ProductOut.model_validate(p) for p in overdue],

@@ -32,6 +32,7 @@ from ..models import (
 from ..routers.products import _recompute_status, run_user_reminders
 from ..schemas import AnalyzeOut, ConfirmScanIn, ScanDetailOut, ScanJobOut, ScanOut
 from ..services.category_classifier import normalize_category
+from ..services.ocr_service import ocr_service
 from ..services.evidence_fusion import AnalysisResult, Stage, analyze_images
 from ..services.media_token import make_image_token, verify_image_token
 from ..services.time_utils import local_today
@@ -379,6 +380,18 @@ def create_scan_job(
     The response returns before OCR starts, so the browser can show real stage
     progress and survive a page reload without losing the upload.
     """
+    # Prevent duplicate scan jobs for the same user while a job is queued or running
+    existing_job = db.execute(
+        select(ScanJob).where(
+            ScanJob.user_id == user.id,
+            ScanJob.status.in_(["queued", "running"])
+        )
+    ).first()
+    if existing_job:
+        raise HTTPException(
+            status_code=429,
+            detail="A scan is already in progress for this account. Please wait until it completes."
+        )
     saved_images, _decoded, _meta = _save_uploads(db, user.id, files)
     ref = _reference_date(reference_date, settings_row)
     job = ScanJob(
@@ -414,6 +427,12 @@ def get_scan_job(job_id: int, user: CurrentUser, db: DbDep):
         id=job.id, status=job.status, stage=job.stage, progress=job.progress,
         scan_id=job.scan_id, result=result, error=job.error, created_at=job.created_at,
     )
+
+
+@router.get("/ocr_status", response_model=dict)
+def get_ocr_status(user: CurrentUser):
+    """Return OCR engine initialization and cache status."""
+    return ocr_service.status()
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -557,6 +576,19 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
     if scan.outcome == "saved" and scan.product_id:
         saved = db.get(Product, scan.product_id)
         if saved is not None and saved.user_id == user.id:
+            saved.name = payload.name
+            saved.category = normalize_category(payload.category)
+            saved.brand = payload.brand.strip()
+            if payload.batch_number:
+                saved.batch_number = payload.batch_number.strip()
+            if payload.notes:
+                saved.notes = payload.notes.strip()
+            saved.expiry_date = payload.expiry_date
+            saved.mfg_date = payload.mfg_date
+            saved.reminder_enabled = payload.reminder_enabled
+            _recompute_status(saved, settings_row.expiry_soon_days, local_today(getattr(settings_row, "timezone", None)))
+            db.commit()
+            db.refresh(saved)
             response.status_code = status.HTTP_200_OK
             return {"product_id": saved.id, "scan_id": scan.id, "status": saved.status,
                     "message": "This scan was already saved.", "already_saved": True}

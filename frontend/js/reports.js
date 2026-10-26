@@ -93,25 +93,22 @@
      '</div>' +
     '</div>' +
 
-    '<div class="grid cols-2">' +
-     '<div class="card">' +
-      '<h3>Safety & Quality Health</h3>' +
-      '<dl class="kv" style="margin-top: .8rem;">' +
-       '<dt>Verification Coverage</dt><dd>' + (total - unverified) + ' of ' + total + ' verified (' + (total > 0 ? Math.round(((total - unverified) / total) * 100) : 100) + '%)</dd>' +
-       '<dt>Products Requiring Check</dt><dd>' + unverified + ' item(s)</dd>' +
-       '<dt>At-Risk Inventory</dt><dd>' + (soon + expired) + ' item(s) (' + atRiskPct + '%)</dd>' +
-       '<dt>Average Trust Score</dt><dd>' + (summary.avg_trust_score != null ? Math.round(summary.avg_trust_score) + '/100' : '—') + '</dd>' +
-      '</dl>' +
-     '</div>' +
+    (window.renderSafetyHealthCards ?
+     window.renderSafetyHealthCards({
+      total: total,
+      unverified: unverified,
+      soon: soon,
+      expired: expired,
+      avgTrust: summary.avg_trust_score
+     }) : '') +
 
-     '<div class="card">' +
-      '<h3>Expiry Insights & Recommendations</h3>' +
-      '<ul class="list" style="margin-top: .6rem; padding-left: 1.2rem; font-size: .9rem;">' +
-       (expired > 0 ? '<li class="exp" style="margin-bottom: .4rem;"><strong>' + expired + ' expired item(s)</strong> detected. Safely dispose of or recycle immediately.</li>' : '<li>✓ No expired items in this report.</li>') +
-       (soon > 0 ? '<li class="soon" style="margin-bottom: .4rem;"><strong>' + soon + ' item(s) expiring soon</strong>. Prioritize consumption or inventory rotation.</li>' : '<li>✓ No immediate expirations pending.</li>') +
-       (unverified > 0 ? '<li class="ver" style="margin-bottom: .4rem;"><strong>' + unverified + ' product(s) lack complete date evidence</strong>. Re-scan or manually confirm dates.</li>' : '<li>✓ All products have confirmed dates.</li>') +
-      '</ul>' +
-     '</div>' +
+    '<div class="card" style="margin-top: 1.2rem;">' +
+     '<h3>Expiry Insights & Recommendations</h3>' +
+     '<ul class="list" style="margin-top: .6rem; padding-left: 1.2rem; font-size: .9rem;">' +
+      (expired > 0 ? '<li class="exp" style="margin-bottom: .4rem;"><strong>' + expired + ' expired item(s)</strong> detected. Safely dispose of or recycle immediately.</li>' : '<li>✓ No expired items in this report.</li>') +
+      (soon > 0 ? '<li class="soon" style="margin-bottom: .4rem;"><strong>' + soon + ' item(s) expiring soon</strong>. Prioritize consumption or inventory rotation.</li>' : '<li>✓ No immediate expirations pending.</li>') +
+      (unverified > 0 ? '<li class="ver" style="margin-bottom: .4rem;"><strong>' + unverified + ' product(s) lack complete date evidence</strong>. Re-scan or manually confirm dates.</li>' : '<li>✓ All products have confirmed dates.</li>') +
+     '</ul>' +
     '</div>';
 
   } catch (err) {

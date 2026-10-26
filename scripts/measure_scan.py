@@ -33,7 +33,12 @@ def main():
 
     # 2. Register fresh test account
     test_email = f"scantest_{int(time.time())}@example.com"
-    reg_body = json.dumps({"email": test_email, "password": "ScanPassword1!", "full_name": "Scan Tester"}).encode()
+    reg_body = json.dumps({
+        "email": test_email,
+        "password": "ScanPassword1!",
+        "full_name": "Scan Tester",
+        "phone": f"+9198{int(time.time() * 10) % 100000000:08d}"
+    }).encode()
     r = opener.open(urllib.request.Request(f"{BASE}/api/auth/register", data=reg_body, headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token}))
     reg_res = json.loads(r.read().decode())
     csrf_token = reg_res.get("csrf_token", csrf_token)

@@ -243,4 +243,10 @@ if settings.docs_enabled:
         return get_redoc_html(openapi_url="/api/openapi.json", title=f"{app.title} - ReDoc")
 
 
+frontend_dir = BASE_DIR / "frontend"
+if frontend_dir.is_dir():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(frontend_dir), html=True), name="frontend")
+
+
 

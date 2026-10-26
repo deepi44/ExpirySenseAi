@@ -266,6 +266,7 @@ class DashboardOut(BaseModel):
     verification_required: int
     archived: int
     unread_notifications: int
+    avg_trust_score: float | None = None
     upcoming_reminders: list[dict[str, Any]]
     active_products: list[ProductOut] = Field(default_factory=list)
     overdue_products: list[ProductOut] = Field(default_factory=list)

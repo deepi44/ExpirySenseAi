@@ -55,6 +55,8 @@ import backend.routers.scans as scans_router  # noqa: E402
 from backend.services.product_extraction import extract_product_fields  # noqa: E402
 from backend.services.reminder_service import process_reminders  # noqa: E402
 
+from backend.config import settings  # noqa: E402
+settings.upload_dir = str(TEST_UPLOADS)
 client = TestClient(app, raise_server_exceptions=False)
 TODAY = datetime.now(timezone.utc).date()
 

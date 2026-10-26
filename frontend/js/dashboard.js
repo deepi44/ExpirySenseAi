@@ -53,6 +53,143 @@ function bar(label, count, max, pct) {
   "<strong>" + count + suffix + "</strong></div>";
 }
 
+function renderSafetyHealthCards(opts) {
+  var total = Number(opts.total || 0);
+  var unverified = Number(opts.unverified || 0);
+  var soon = Number(opts.soon || 0);
+  var expired = Number(opts.expired || 0);
+  var avgTrust = opts.avgTrust;
+
+  // 1. Verification Coverage
+  var verified = Math.max(0, total - unverified);
+  var covValHtml, covBadge, covDesc;
+  if (total === 0) {
+    covValHtml = '<div class="health-card-value empty-state">No products verified yet</div>';
+    covBadge = '<span class="badge-status muted">No Data</span>';
+    covDesc = 'No eligible saved products to verify';
+  } else {
+    var covPct = Math.round((verified / total) * 100);
+    covValHtml = '<div class="health-card-value">' + verified + ' of ' + total + ' verified (' + covPct + '%)</div>';
+    covBadge = covPct === 100
+      ? '<span class="badge-status safe">100% Verified</span>'
+      : (covPct >= 70 ? '<span class="badge-status safe">Good</span>' : '<span class="badge-status ver">Review Needed</span>');
+    covDesc = 'Products confirmed with complete label evidence';
+  }
+
+  // 2. Products Requiring Check
+  var checkValHtml = '<div class="health-card-value">' + unverified + ' item(s)</div>';
+  var checkBadge = unverified > 0
+    ? '<span class="badge-status ver">Needs Review</span>'
+    : '<span class="badge-status safe">All Clear</span>';
+  var checkDesc = unverified > 0
+    ? 'Action needed: confirm or re-scan label evidence'
+    : 'Zero products requiring confirmation or review';
+
+  // 3. At-Risk Inventory
+  var atRiskCount = soon + expired;
+  var atRiskPct = total > 0 ? Math.round((atRiskCount / total) * 100) : 0;
+  var atRiskValHtml = '<div class="health-card-value">' + atRiskCount + ' item(s) (' + atRiskPct + '%)</div>';
+  var atRiskBadge, atRiskDesc;
+  if (total === 0) {
+    atRiskBadge = '<span class="badge-status safe">No Risk</span>';
+    atRiskDesc = 'No active inventory at risk of expiration';
+  } else if (expired > 0) {
+    atRiskBadge = '<span class="badge-status exp">' + expired + ' Expired</span>';
+    atRiskDesc = expired + ' expired, ' + soon + ' expiring within window';
+  } else if (soon > 0) {
+    atRiskBadge = '<span class="badge-status soon">' + soon + ' Expiring</span>';
+    atRiskDesc = soon + ' item(s) expiring within alert window';
+  } else {
+    atRiskBadge = '<span class="badge-status safe">Optimal</span>';
+    atRiskDesc = 'All inventory within safe shelf life';
+  }
+
+  // 4. Average Trust Score
+  var trustValHtml, trustBadge, trustDesc;
+  if (avgTrust == null || avgTrust === "" || total === 0) {
+    trustValHtml = '<div class="health-card-value empty-state">N/A</div>';
+    trustBadge = '<span class="badge-status muted">No Scores</span>';
+    trustDesc = 'Valid trust scores appear once products are verified';
+  } else {
+    var scoreNum = Math.round(Number(avgTrust));
+    trustValHtml = '<div class="health-card-value">' + scoreNum + '/100</div>';
+    trustBadge = scoreNum >= 80
+      ? '<span class="badge-status safe">High</span>'
+      : (scoreNum >= 50 ? '<span class="badge-status soon">Moderate</span>' : '<span class="badge-status exp">Low</span>');
+    trustDesc = 'Average confidence across analyzed product labels';
+  }
+
+  return (
+    '<div class="health-section">' +
+      '<div class="health-head">' +
+        '<h3>' +
+          '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--primary);"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>' +
+          'Safety & Quality Health' +
+        '</h3>' +
+        '<span class="tiny muted">Real-time inventory verification metrics</span>' +
+      '</div>' +
+      '<div class="health-grid">' +
+        '<div class="health-card">' +
+          '<div class="health-card-top">' +
+            '<div class="health-card-title-wrap">' +
+              '<span class="health-card-icon">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>' +
+              '</span>' +
+              '<span class="health-card-title">Verification Coverage</span>' +
+            '</div>' +
+            covBadge +
+          '</div>' +
+          covValHtml +
+          '<div class="health-card-desc">' + covDesc + '</div>' +
+        '</div>' +
+
+        '<div class="health-card ' + (unverified > 0 ? 'warn' : 'success') + '">' +
+          '<div class="health-card-top">' +
+            '<div class="health-card-title-wrap">' +
+              '<span class="health-card-icon">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>' +
+              '</span>' +
+              '<span class="health-card-title">Products Requiring Check</span>' +
+            '</div>' +
+            checkBadge +
+          '</div>' +
+          checkValHtml +
+          '<div class="health-card-desc">' + checkDesc + '</div>' +
+        '</div>' +
+
+        '<div class="health-card ' + (expired > 0 ? 'danger' : (soon > 0 ? 'warn' : 'success')) + '">' +
+          '<div class="health-card-top">' +
+            '<div class="health-card-title-wrap">' +
+              '<span class="health-card-icon">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>' +
+              '</span>' +
+              '<span class="health-card-title">At-Risk Inventory</span>' +
+            '</div>' +
+            atRiskBadge +
+          '</div>' +
+          atRiskValHtml +
+          '<div class="health-card-desc">' + atRiskDesc + '</div>' +
+        '</div>' +
+
+        '<div class="health-card">' +
+          '<div class="health-card-top">' +
+            '<div class="health-card-title-wrap">' +
+              '<span class="health-card-icon">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>' +
+              '</span>' +
+              '<span class="health-card-title">Average Trust Score</span>' +
+            '</div>' +
+            trustBadge +
+          '</div>' +
+          trustValHtml +
+          '<div class="health-card-desc">' + trustDesc + '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>'
+  );
+}
+window.renderSafetyHealthCards = renderSafetyHealthCards;
+
 function activeItem(p) {
  var days = p.days_remaining != null ? p.days_remaining : A().daysLeft(p.expiry_date);
  return '<li class="inventory-row">' +
@@ -150,7 +287,7 @@ async function render(page) {
  }).join("");
 
  var activeHtml = active.length ? active.slice(0, 8).map(activeItem).join("") :
-  '<li class="empty-row">No active products yet. Scan a label to start your shelf.</li>';
+  '<li class="empty-row">No active products saved yet.</li>';
 
  var upcomingHtml = upcoming.length ? upcoming.slice(0, 6).map(upcomingItem).join("") :
   '<li class="empty-row">Nothing expiring in the next 30 days.</li>';
@@ -164,7 +301,7 @@ async function render(page) {
   var pct = c.percentage != null ? c.percentage : (catTotal ? c.count * 100 / catTotal : 0);
   return '<div class="legend-row"><span class="legend-dot ' + esc(c.category.toLowerCase()) + '"></span>' +
    '<span>' + esc(c.category) + '</span><strong>' + c.count + '</strong><span class="muted tiny">' + pct + '%</span></div>';
- }).join("") : '<p class="muted small">No category data yet.</p>';
+ }).join("") : '<p class="muted small">No data yet.</p>';
 
  var trends = d.expiry_trends || [];
  var tmax = trends.reduce(function (m, t) { return Math.max(m, t.count); }, 0);
@@ -189,7 +326,15 @@ async function render(page) {
    '</div>' +
   '</div>' +
 
-  '<div class="stats dash-stats">' + cards + '</div>' +
+  '<div class="stats dash-stats" style="margin-bottom: 1.25rem;">' + cards + '</div>' +
+
+  renderSafetyHealthCards({
+   total: d.total,
+   unverified: d.verification_required,
+   soon: d.expiring_soon,
+   expired: d.expired,
+   avgTrust: d.avg_trust_score
+  }) +
 
   '<div class="dash-grid">' +
    '<section class="card dash-panel wide">' +

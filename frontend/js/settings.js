@@ -108,14 +108,14 @@
           '<div class="row between"><strong class="small">Email delivery</strong>' + badge(true, "CONFIGURED") + '</div>' +
           '<p class="tiny muted" style="margin: .3rem 0 0;">Recipient: ' + esc(email.recipient || "account email") + '<br>SMTP accepts messages from this server; final delivery still depends on the mail provider.</p>' +
           '<div class="row" style="margin-top: .5rem;"><button class="btn small" type="button" data-test-email>Send test email</button></div>' +
-         '</div>' : '<div class="form-note">Email delivery is not configured on this server. In-app reminders remain fully active.</div>') +
+         '</div>' : '<div class="form-note">Email delivery is not configured on this server. In-app reminders remain fully active. Configure SMTP settings to enable email delivery.</div>') +
        (sms.configured
         ? '<label class="check"><input id="st-sms" type="checkbox" ' + (s.sms_reminders_enabled ? 'checked' : '') + '> SMS expiry alerts</label>' +
          '<div class="card soft" style="padding: .7rem; margin-left: 1.5rem;">' +
           '<div class="row between"><strong class="small">SMS delivery</strong>' + badge(true, "CONFIGURED") + '</div>' +
           '<p class="tiny muted" style="margin: .3rem 0 0;">Verified phone: ' +
            (sms.verified ? esc(sms.recipient || "yes") : "not verified") + '<br>' + esc(sms.note || "") + '</p>' +
-         '</div>' : '<div class="form-note">SMS delivery is not configured. This deployment supports in-app alerts only.</div>') +
+         '</div>' : '<div class="form-note">SMS delivery is not configured. This deployment supports in-app alerts only. Configure SMS provider settings to enable SMS delivery.</div>') +
        '<label class="check"><input id="st-browser" type="checkbox" ' + (s.browser_notifications ? 'checked' : '') + '> Browser notifications while this tab is open (permission required)</label>' +
       '</div>' +
       '<p class="tiny muted" style="margin-top: .6rem;">No external delivery is reported as successful unless the provider accepted the message. In-app notifications are stored persistently.</p>' +

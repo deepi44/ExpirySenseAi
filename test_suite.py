@@ -63,15 +63,16 @@ def run_tests():
     test_email_a = f"test_user_a_{int(time.time())}@example.com"
     test_pw = "ValidPass123!"
 
+    phone_a = f"+9198{int(time.time() * 100) % 100000000:08d}"
     # 3a. Invalid password validation
     r_bad_pw = client.post("/api/auth/register", json={
-        "email": test_email_a, "password": "short", "full_name": "Test User A", "phone": "+919876543210"
+        "email": test_email_a, "password": "short", "full_name": "Test User A", "phone": phone_a
     })
     assert_eq(r_bad_pw.status_code, 422, "Short password should fail 422")
 
     # 3b. Successful registration
     r_reg = client.post("/api/auth/register", json={
-        "email": test_email_a, "password": test_pw, "full_name": "Test User A", "phone": "+919876543210"
+        "email": test_email_a, "password": test_pw, "full_name": "Test User A", "phone": phone_a
     })
     assert_eq(r_reg.status_code, 201, f"Register user A: {r_reg.text}")
     user_a = r_reg.json()["user"]
@@ -254,8 +255,9 @@ def run_tests():
     log("=== 12. User Data Isolation Verification ===")
     # Register User B
     test_email_b = f"test_user_b_{int(time.time())}@example.com"
+    phone_b = f"+9197{int(time.time() * 100) % 100000000:08d}"
     r_reg_b = client.post("/api/auth/register", json={
-        "email": test_email_b, "password": "PasswordUserB123!", "full_name": "Test User B", "phone": "+919876543299"
+        "email": test_email_b, "password": "PasswordUserB123!", "full_name": "Test User B", "phone": phone_b
     })
     assert_eq(r_reg_b.status_code, 201)
     cookies_b = {
