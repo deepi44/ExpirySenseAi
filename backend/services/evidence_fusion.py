@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -100,6 +101,9 @@ class AnalysisResult:
     category: str = "Other"
     category_confidence: float = 0.0
     category_source: str = "default"
+    category_needs_confirmation: bool = False
+    category_scores: dict[str, float] = field(default_factory=dict)
+    category_evidence: list[str] = field(default_factory=list)
     product_name_confidence: float = 0.0
     batch_number: str = ""
     brand: str = ""
@@ -108,6 +112,8 @@ class AnalysisResult:
     field_extraction_breakdown: list[dict] = field(default_factory=list)
     variants_per_image: list[list[str]] = field(default_factory=list)
     elapsed_ms: int = 0
+    analysis_ok: bool = True
+    error: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -117,6 +123,9 @@ class AnalysisResult:
             "category": self.category,
             "category_confidence": round(self.category_confidence, 3),
             "category_source": self.category_source,
+            "category_needs_confirmation": self.category_needs_confirmation,
+            "category_scores": {k: round(v, 3) for k, v in self.category_scores.items()},
+            "category_evidence": self.category_evidence,
             "product_name_confidence": round(self.product_name_confidence, 3),
             "batch_number": self.batch_number,
             "brand": self.brand,
@@ -142,6 +151,8 @@ class AnalysisResult:
             "reference_date": self.reference_date.isoformat(),
             "ocr_engine": self.ocr_engine,
             "elapsed_ms": self.elapsed_ms,
+            "analysis_ok": self.analysis_ok,
+            "error": self.error,
         }
 
 
@@ -218,14 +229,25 @@ def analyze_images(
     soon_days: int = 30,
     load_fn=None,
     default_category: str = "Other",
+    images: list[np.ndarray] | None = None,
+    image_meta: list[dict] | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> AnalysisResult:
     """Run the full verification pipeline over 1..3 images of one product.
 
-    `load_fn(path)` may be injected by tests; default reads with OpenCV.
-    Never fabricates: any engine failure is recorded as a real error stage.
+    ``images`` may carry already-decoded, EXIF-corrected arrays from the upload
+    endpoint so the same bytes are never decoded twice. ``load_fn(path)`` remains
+    available for tests and re-analysis from disk. Never fabricates: any engine
+    failure is recorded as a real error stage.
     """
     started = time.time()
     stages: list[Stage] = []
+
+    def _report(pct: int, label: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, label)
+
+    _report(3, 'Loading images')
     qualities: list[QualityResult] = []
     variants_per_image: list[dict[str, np.ndarray]] = []
     scales: list[tuple[float, float]] = []
@@ -239,20 +261,30 @@ def analyze_images(
     # --- Stage 1: image received ---
     loaded: list[np.ndarray] = []
     load_errors: list[str] = []
-    file_meta = []
-    for i, p in enumerate(paths):
-        try:
-            img = (load_fn or _default_load)(p)
-            loaded.append(img)
-            file_meta.append({"index": i, "name": p.name, "width": int(img.shape[1]),
-                              "height": int(img.shape[0]), "bytes": p.stat().st_size})
-        except Exception as exc:
-            load_errors.append(f"{p.name}: {exc}")
+    file_meta = list(image_meta or [])
+    if images is not None:
+        loaded = list(images)
+        if not file_meta:
+            file_meta = [
+                {"index": i, "name": p.name, "width": int(img.shape[1]),
+                 "height": int(img.shape[0]), "bytes": p.stat().st_size if p.exists() else 0}
+                for i, (p, img) in enumerate(zip(paths, loaded))
+            ]
+    else:
+        for i, p in enumerate(paths):
+            try:
+                img = (load_fn or _default_load)(p)
+                loaded.append(img)
+                file_meta.append({"index": i, "name": p.name, "width": int(img.shape[1]),
+                                  "height": int(img.shape[0]), "bytes": p.stat().st_size})
+            except Exception as exc:
+                load_errors.append(f"{p.name}: {exc}")
     stage_img = Stage("image_received", "Image received",
                       "ok" if not load_errors else ("error" if not loaded else "warning"),
                       f"{len(loaded)} image(s) decoded successfully." if not load_errors
                       else "Some images failed to decode: " + "; ".join(load_errors),
                       {"files": file_meta, "errors": load_errors})
+    _report(8, 'Images decoded')
     stages.append(stage_img)
     if not loaded:
         empty = _fallback_result(stages, qualities, candidates, reference_date, started, "No decodable image.")
@@ -271,6 +303,8 @@ def analyze_images(
         {"images": [q.as_dict() for q in qualities]},
     ))
 
+    _report(15, 'Measured image quality')
+
     # --- Stage 3: preprocessing ---
     variant_names: list[list[str]] = []
     for img, q in zip(loaded, qualities):
@@ -285,16 +319,24 @@ def analyze_images(
                         + "; ".join(f"image{i}: {','.join(v)}" for i, v in enumerate(variant_names)),
                         {"variants": variant_names}))
 
+    _report(25, 'Prepared OCR variants')
+
     # --- Stage 4: OCR ---
+    _report(30, 'Reading label text (OCR)')
     ocr_started = time.time()
     try:
+        cache_before = ocr_service.cache_stats()
         all_lines, ocr_engine = ocr_service.run(variants_per_image, scales)
+        cache_after = ocr_service.cache_stats()
+        cache_hits = cache_after["hits"] - cache_before["hits"]
         stages.append(Stage(
             "ocr", "OCR", "ok",
             f"{ocr_engine} recognized {len(all_lines)} text regions in "
-            f"{time.time() - ocr_started:.1f}s (engine loaded once and reused).",
+            f"{time.time() - ocr_started:.1f}s (engine loaded once and reused)."
+            + (f" {cache_hits} cached pass(es) reused." if cache_hits else ""),
             {"engine": ocr_engine, "lines": len(all_lines),
              "init_seconds": ocr_service.init_seconds,
+             "cache_hits": cache_hits,
              "mean_confidence": round(
                  sum(l.confidence for l in all_lines) / len(all_lines), 3) if all_lines else 0.0},
         ))
@@ -304,7 +346,11 @@ def analyze_images(
         stages.append(Stage("ocr", "OCR", "error",
                             f"OCR failed: {ocr_error}", {"engine": "unavailable", "error": ocr_error}))
 
+    _report(65, 'Text recognized')
+
     deduped = deduplicate_lines(all_lines)
+
+    _report(72, 'Extracting printed dates')
 
     # --- Stage 5: date extraction ---
     for line in deduped:
@@ -329,6 +375,8 @@ def analyze_images(
                             + (" because OCR failed." if ocr_error else " from the recognized text.")),
         {"patterns_seen": sorted({c.raw_text for c in candidates})},
     ))
+
+    _report(78, 'Classifying date roles')
 
     # --- Stage 6: date-role classification (text proximity + bbox proximity) ---
     lines_by_index: dict[int, list[OcrLine]] = {}
@@ -423,6 +471,8 @@ def analyze_images(
         chosen_mfg.used = True
         if note_mfg:
             convention_note = (convention_note + " " + note_mfg).strip()
+
+    _report(84, 'Fusing evidence across photos')
 
     # --- Stage 7: cross-image fusion ---
     images_with_expiry = {c.image_index for c in exp_cands}
@@ -530,6 +580,8 @@ def analyze_images(
          "notes": conflict_notes},
     ))
 
+    _report(90, 'Extracting product name and category')
+
     # --- Stage 9: product field extraction (name/category/batch) ---
     fields = extract_product_fields(deduped, default_category=default_category)
     field_score, field_breakdown = compute_field_extraction_score(
@@ -542,11 +594,13 @@ def analyze_images(
         "field_extraction", "Product field extraction",
         "ok" if fields.product_name else "warning",
         (f"Product name {'recognized' if fields.product_name else 'not recognized'}; "
-         f"category {'identified from label keywords' if fields.category_source == 'ocr_keyword' else 'not reliably identified (manual selection needed)'}; "
+         f"category {'identified from label keywords' if fields.category_source == 'ocr_keyword' and not fields.category_needs_confirmation else ('not reliably identified (manual selection needed)' if fields.category_source == 'default' else 'ambiguous, confirmation required')}; "
          f"batch {'found' if fields.batch_number else 'not found'}. "
          f"Field extraction score {field_score}/100 (extraction confidence only, not safety)."),
         {"fields": fields.as_dict(), "score": field_score, "breakdown": field_breakdown},
     ))
+
+    _report(94, 'Computing trust score')
 
     # --- Stage 10: trust score (date evidence + field extraction) ---
     quality_score = (sum(q.score for q in qualities) / len(qualities)) if qualities else 0.0
@@ -590,6 +644,8 @@ def analyze_images(
          "field_breakdown": field_breakdown, "threshold": MIN_TRUST_FOR_STATUS},
     ))
 
+    _report(97, 'Finalizing verdict')
+
     # --- Stage 11: final verdict ---
     gate_ok = role_gate or derived is not None
     status = compute_status(
@@ -624,6 +680,9 @@ def analyze_images(
         ocr_engine=ocr_engine, product_name=fields.product_name,
         category=fields.category, category_confidence=fields.category_confidence,
         category_source=fields.category_source,
+        category_needs_confirmation=fields.category_needs_confirmation,
+        category_scores=fields.category_scores,
+        category_evidence=fields.category_evidence,
         product_name_confidence=fields.name_confidence,
         batch_number=fields.batch_number,
         brand=fields.brand, brand_confidence=fields.brand_confidence,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -10,12 +11,26 @@ from sqlalchemy import func, select
 from ..dependencies import CurrentUser, CurrentUserSettings, DbDep
 from ..models import ActivityLog, Notification, Product, ProductImage, ReminderDelivery, Scan
 from ..schemas import DashboardOut, ProductCreate, ProductListOut, ProductOut, ProductUpdate
+from ..services.category_classifier import (
+    CANONICAL_CATEGORIES, LEGACY_CATEGORY_ALIASES, normalize_category,
+)
 from ..services.expiry_detection import compute_product_status, compute_status
+from ..services.media_token import make_image_token
+from ..services.reminder_service import process_reminders
+from ..services.time_utils import local_today
+
+logger = logging.getLogger(__name__)
+
+
+def _user_today(settings_row) -> date:
+    """Calendar 'today' as seen by this user, not the UTC server date."""
+    return local_today(getattr(settings_row, "timezone", None))
 
 router = APIRouter(prefix="/api/products", tags=["products"])
 
-CATEGORIES = ["Food", "Medicine", "Cosmetic", "Cosmetics", "Personal Care",
-              "Baby Products", "Household", "Other"]
+CATEGORIES = list(CANONICAL_CATEGORIES) + [
+    name for name in LEGACY_CATEGORY_ALIASES if name not in CANONICAL_CATEGORIES
+]
 
 
 def _log(db, user_id: int, action: str, entity_type: str, entity_id: str, detail: str = "") -> None:
@@ -97,6 +112,19 @@ def _reset_reminders_for_date_change(db, user_id: int, product_id: int,
         ).delete(synchronize_session=False)
 
 
+def run_user_reminders(db, user_id: int) -> dict:
+    """Generate this user's due reminders immediately after a save.
+
+    Reminder failures must never fail the product save that already succeeded.
+    """
+    try:
+        return process_reminders(db, user_id=user_id)
+    except Exception:
+        db.rollback()
+        logger.exception("Immediate reminder generation failed for user %s", user_id)
+        return {"created": 0, "skipped": 0, "failed": 0, "error": "reminder generation failed"}
+
+
 @router.get("", response_model=ProductListOut)
 def list_products(
     user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings,
@@ -111,7 +139,7 @@ def list_products(
     page_size: int = Query(default=50, ge=1, le=200),
 ):
     # Enforce database/backend level expiry status alignment
-    _sync_product_expiries(db, user.id, settings_row.expiry_soon_days)
+    _sync_product_expiries(db, user.id, settings_row.expiry_soon_days, _user_today(settings_row))
 
     stmt = select(Product).where(Product.user_id == user.id)
     if not include_archived:
@@ -125,7 +153,12 @@ def list_products(
         like = f"%{q.strip()}%"
         stmt = stmt.where(Product.name.ilike(like) | Product.brand.ilike(like) | Product.notes.ilike(like))
     if category:
-        stmt = stmt.where(Product.category == category)
+        canonical = normalize_category(category)
+        stored_names = [
+            name for name, target in LEGACY_CATEGORY_ALIASES.items()
+            if target == canonical
+        ]
+        stmt = stmt.where(Product.category.in_(stored_names))
     if status_filter:
         if status_filter not in ("SAFE", "EXPIRING_SOON", "EXPIRED", "VERIFICATION_REQUIRED"):
             raise HTTPException(status_code=422, detail="Invalid status filter.")
@@ -154,9 +187,10 @@ def create_product(payload: ProductCreate, user: CurrentUser, db: DbDep,
         raise HTTPException(status_code=422, detail="Manufacturing date cannot be after the expiry date.")
 
     # Idempotency: repeated identical submissions surface as 409 with the existing id.
-    batch = payload.brand.strip()  # brand used as part of batch differentiation
+    # Must match confirm_scan's key exactly or the same product can be saved twice.
     batch_key = hashlib.sha256(
-        f"{payload.name}|{payload.expiry_date}|{payload.category}|{batch}".encode()).hexdigest()[:32]
+        f"{payload.name}|{payload.expiry_date}|{payload.category}|{payload.batch_number.strip()}".encode()
+    ).hexdigest()[:32]
     existing = db.execute(select(Product).where(
         Product.user_id == user.id, Product.name == payload.name,
         Product.expiry_date == payload.expiry_date, Product.batch_key == batch_key,
@@ -176,7 +210,7 @@ def create_product(payload: ProductCreate, user: CurrentUser, db: DbDep,
         reminder_enabled=payload.reminder_enabled, batch_key=batch_key,
         trust_score=payload.trust_score if payload.trust_score is not None else 0,
     )
-    _recompute_status(p, settings_row.expiry_soon_days)
+    _recompute_status(p, settings_row.expiry_soon_days, _user_today(settings_row))
     db.add(p)
     db.flush()
 
@@ -194,6 +228,7 @@ def create_product(payload: ProductCreate, user: CurrentUser, db: DbDep,
     _log(db, user.id, "product_create", "product", str(p.id), f"Saved '{p.name}'")
     db.commit()
     db.refresh(p)
+    run_user_reminders(db, user.id)
     return ProductOut.model_validate(p)
 
 
@@ -228,11 +263,12 @@ def update_product(product_id: int, payload: ProductUpdate, user: CurrentUser, d
     if p.mfg_date and p.expiry_date and p.mfg_date > p.expiry_date:
         db.rollback()
         raise HTTPException(status_code=422, detail="Manufacturing date cannot be after the expiry date.")
-    _recompute_status(p, settings_row.expiry_soon_days)
+    _recompute_status(p, settings_row.expiry_soon_days, _user_today(settings_row))
     _reset_reminders_for_date_change(db, user.id, p.id, old_expiry, p.expiry_date)
     _log(db, user.id, "product_update", "product", str(p.id), f"Updated '{p.name}'")
     db.commit()
     db.refresh(p)
+    run_user_reminders(db, user.id)
     return ProductOut.model_validate(p)
 
 
@@ -255,10 +291,11 @@ def restore_product(product_id: int, user: CurrentUser, db: DbDep,
     if p.archived:
         p.archived = False
         p.archived_at = None
-        _recompute_status(p, settings_row.expiry_soon_days)
+        _recompute_status(p, settings_row.expiry_soon_days, _user_today(settings_row))
         _log(db, user.id, "product_restore", "product", str(p.id), f"Restored '{p.name}'")
         db.commit()
         db.refresh(p)
+        run_user_reminders(db, user.id)
     return ProductOut.model_validate(p)
 
 
@@ -267,15 +304,19 @@ def delete_product(product_id: int, user: CurrentUser, db: DbDep):
     p = _get_owned(db, user.id, product_id)
     name = p.name
     # Delete stored image files with the row (owned by this user only).
-    from pathlib import Path
     from ..config import settings as cfg
+    upload_root = cfg.upload_path.resolve()
     for img in list(p.images):
-        fp = cfg.upload_path / img.stored_name
-        if fp.is_file() and len(img.stored_name) == 32 + 4:
+        for filename in {img.stored_name, getattr(img, "processed_name", "") or ""}:
+            if not filename:
+                continue
+            fp = (cfg.upload_path / filename).resolve()
+            if fp.parent != upload_root or not fp.is_file():
+                continue
             try:
                 fp.unlink()
             except OSError:
-                pass
+                logger.warning("Could not delete product image file %s", fp)
     _log(db, user.id, "product_delete", "product", str(p.id), f"Deleted '{name}'")
     db.delete(p)
     db.commit()
@@ -300,7 +341,7 @@ def product_scans(product_id: int, user: CurrentUser, db: DbDep):
 def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
     """Every number is aggregated from this user's rows at request time."""
     now = datetime.now(timezone.utc)
-    today = now.date()
+    today = _user_today(settings_row)
     soon = settings_row.expiry_soon_days
 
     # Enforce database/backend level expiry status alignment
@@ -359,28 +400,23 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
             "trust_score": p.trust_score,
             "reminder_enabled": p.reminder_enabled,
             "image_id": p.images[0].id if p.images else None,
+            "image_url": (
+                f"/api/scans/images/{p.images[0].id}?token="
+                f"{make_image_token(p.images[0].user_id, p.images[0].id)}"
+                if p.images else None
+            ),
         }
         for p in upcoming
     ]
 
-    recent_products = [ProductOut.model_validate(p) for p in
-                       sorted(active, key=lambda p: p.created_at, reverse=True)[:6]]
-
     # Category breakdown over ALL saved (non-deleted) records, normalised into
-    # the four workflow categories. Each product is counted once regardless of
-    # how many images are attached.
-    aliases = {
-        "Cosmetics": "Cosmetic",
-        "Personal Care": "Cosmetic",
-        "Baby Products": "Other",
-        "Household": "Other",
-    }
-    primary_categories = ["Medicine", "Cosmetic", "Food", "Other"]
+    # the four canonical categories. Each product is counted once regardless of
+    # how many images are attached. Stored legacy names are read-mapped, never
+    # rewritten without the user's action.
+    primary_categories = list(CANONICAL_CATEGORIES)
     cat_counts = {c: 0 for c in primary_categories}
     for p in all_saved:
-        cat = aliases.get(p.category, p.category)
-        if cat not in cat_counts:
-            cat = "Other"
+        cat = normalize_category(p.category)
         cat_counts[cat] += 1
     saved_total = sum(cat_counts.values())
     category_breakdown = [
@@ -392,37 +428,9 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
         for cat in primary_categories
     ] if saved_total else []
 
-    # 3 newest scans strictly limited and sorted descending by scan timestamp
-    three_scans = db.execute(
-        select(Scan).where(Scan.user_id == user.id)
-        .order_by(Scan.created_at.desc()).limit(3)
-    ).scalars().all()
-
-    recent_scans = [
-        {
-            "id": s.id,
-            "product_id": s.product_id,
-            "product_name": s.product_name or "Scanned Product",
-            "category": s.category,
-            "status": s.status,
-            "trust_score": s.trust_score,
-            "expiry_date": s.expiry_date.isoformat() if s.expiry_date else None,
-            "mfg_date": s.mfg_date.isoformat() if s.mfg_date else None,
-            "outcome": s.outcome,
-            "created_at": s.created_at.isoformat() if s.created_at else None,
-        }
-        for s in three_scans
-    ]
-
-    activities = db.execute(
-        select(ActivityLog).where(ActivityLog.user_id == user.id)
-        .order_by(ActivityLog.created_at.desc()).limit(10)).scalars().all()
-    recent_activity = [
-        {"id": a.id, "action": a.action, "entity_type": a.entity_type,
-         "detail": a.detail, "created_at": a.created_at}
-        for a in activities
-    ]
-
+    # The dashboard intentionally shows aggregates and actionable inventory only.
+    # Recent-scans / activity feed queries are not run; the legacy fields stay in
+    # the response as empty lists so older clients keep working.
     return DashboardOut(
         total=len(active), safe=counts["SAFE"], expiring_soon=counts["EXPIRING_SOON"],
         expired=counts["EXPIRED"], verification_required=counts["VERIFICATION_REQUIRED"],
@@ -430,9 +438,9 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
         upcoming_reminders=upcoming_reminders,
         active_products=[ProductOut.model_validate(p) for p in active],
         overdue_products=[ProductOut.model_validate(p) for p in overdue],
-        recent_products=recent_products,
-        recent_scans=recent_scans,
-        recent_activity=recent_activity,
+        recent_products=[],
+        recent_scans=[],
+        recent_activity=[],
         category_breakdown=category_breakdown,
         expiry_trends=[{"month": k, "count": v} for k, v in sorted(trend.items())],
         reference_date=today,

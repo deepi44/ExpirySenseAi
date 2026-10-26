@@ -83,7 +83,7 @@ def _parse_iso_date(text: str) -> ParsedDate | None:
 
 def _parse_month_year(text: str) -> ParsedDate | None:
     """MM/YYYY, MM-YYYY, MM.YYYY -> month precision."""
-    m = re.search(r"\b([01]?\d)[./\-]((?:19|20)\d{2})\b", text)
+    m = re.search(r"(?<![\d./\-])([01]?\d)[./\-]((?:19|20)\d{2})(?![\d./\-])", text)
     if not m:
         return None
     mo, y = int(m.group(1)), int(m.group(2))
@@ -117,6 +117,32 @@ def _parse_month_name_date(text: str) -> ParsedDate | None:
     return None
 
 
+def _parse_short_year_date(text: str) -> ParsedDate | None:
+    """DD/MM/YY and MM/YY with an explicit, flagged century assumption."""
+    m = re.search(r"(?<![\d./\-])([0-3]?\d)([./\-])([0-1]?\d)\2(\d{2})(?!\d)", text)
+    if m:
+        d, sep, mo, yy = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
+        y = 2000 + yy if yy <= 50 else 1900 + yy
+        if 1 <= mo <= 12 and _valid_day(y, mo, d):
+            ambiguous = d <= 12 and mo <= 12 and d != mo
+            note = f"Two-digit year '{yy:02d}' read as {y}; century assumption needs confirmation."
+            if ambiguous:
+                note += f" Both DD{sep}MM and MM{sep}DD are valid; read as day-first."
+            return ParsedDate(date(y, mo, d), "day", ambiguous=True,
+                              pattern=f"DD{sep}MM{sep}YY", raw=m.group(0), note=note,
+                              components={"year": y, "month": mo, "day": d})
+    m = re.search(r"(?<![\d./\-])([01]?\d)([./\-])(\d{2})(?![\d./\-])", text)
+    if m:
+        mo, yy = int(m.group(1)), int(m.group(3))
+        y = 2000 + yy if yy <= 50 else 1900 + yy
+        if 1 <= mo <= 12 and VALID_YEAR_MIN <= y <= VALID_YEAR_MAX:
+            return ParsedDate(date(y, mo, 1), "month", ambiguous=True, pattern="MM/YY",
+                              raw=m.group(0),
+                              note=f"Two-digit year '{yy:02d}' read as {y}; confirmation advised.",
+                              components={"year": y, "month": mo})
+    return None
+
+
 def _parse_year_only(text: str) -> ParsedDate | None:
     m = re.search(r"\b((?:19|20)\d{2})\b", text)
     if not m:
@@ -128,11 +154,35 @@ def _parse_year_only(text: str) -> ParsedDate | None:
                       note="Year-only value: low precision.", components={"year": y})
 
 
-PARSERS = [_parse_iso_date, _parse_full_date, _parse_month_year, _parse_month_name_date]
+PARSERS = [
+    _parse_iso_date, _parse_full_date, _parse_short_year_date,
+    _parse_month_year, _parse_month_name_date,
+]
+
+# OCR frequently substitutes these letters for digits on printed date stamps.
+_OCR_DIGIT_MAP = str.maketrans({
+    "O": "0", "o": "0", "I": "1", "l": "1", "|": "1",
+    "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2",
+})
+_OCR_TOKEN_RE = re.compile(r"[0-9OoIl|SsBbZz]{2,}")
 
 
-def parse_date_from_text(text: str) -> list[ParsedDate]:
-    """Extract ALL plausible dates found in a text (labels may carry several)."""
+def normalize_ocr_digits(text: str) -> tuple[str, bool]:
+    """Repair digit-like tokens such as '2O25' or 'O7/12' without touching words."""
+    if not text:
+        return text, False
+
+    def repair(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if not any(ch.isdigit() for ch in token):
+            return token  # 'CLASS' etc. stay untouched
+        return token.translate(_OCR_DIGIT_MAP)
+
+    fixed = _OCR_TOKEN_RE.sub(repair, text)
+    return fixed, fixed != text
+
+
+def _run_parsers(text: str) -> list[ParsedDate]:
     found: list[ParsedDate] = []
     seen: set[tuple] = set()
     for parser in PARSERS:
@@ -149,6 +199,24 @@ def parse_date_from_text(text: str) -> list[ParsedDate]:
         if res and res.value:
             found.append(res)
     return found
+
+
+def parse_date_from_text(text: str) -> list[ParsedDate]:
+    """Extract ALL plausible dates found in a text (labels may carry several)."""
+    found = _run_parsers(text)
+    if found:
+        return found
+
+    # Only fall back to OCR error repair when the original text yielded nothing,
+    # so a genuine date is never replaced by a guess.
+    normalized, changed = normalize_ocr_digits(text)
+    if not changed:
+        return found
+    repaired = _run_parsers(normalized)
+    for item in repaired:
+        item.note = ((item.note + " ").strip()
+                     + f"OCR characters normalized from {text!r}.")
+    return repaired
 
 
 def clamp_expiry(parsed: object, role: str) -> tuple[date | None, str]:

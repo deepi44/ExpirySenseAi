@@ -30,6 +30,7 @@ def _to_out(s: UserSettings) -> SettingsOut:
         sms_expiry_alert=getattr(s, "sms_expiry_alert", True),
         sms_warning_scans=getattr(s, "sms_warning_scans", False),
         default_category=s.default_category,
+        timezone=getattr(s, "timezone", "UTC") or "UTC",
         theme=s.theme, simple_mode=s.simple_mode, high_contrast=s.high_contrast,
         large_text=s.large_text, reduce_motion=s.reduce_motion,
         archive_policy_days=s.archive_policy_days, updated_at=s.updated_at,

@@ -9,13 +9,18 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import Product, Scan
+from .category_classifier import LEGACY_CATEGORY_ALIASES, normalize_category
 from .expiry_detection import compute_product_status
 
 
 def _base_filters(date_from: date | None, date_to: date | None, category: str | None):
     clauses = [Product.archived.is_(False)]
     if category:
-        clauses.append(Product.category == category)
+        canonical = normalize_category(category)
+        clauses.append(Product.category.in_([
+            name for name, target in LEGACY_CATEGORY_ALIASES.items()
+            if target == canonical
+        ]))
     if date_from:
         clauses.append(Product.created_at >= _dt(date_from))
     if date_to:
@@ -50,8 +55,9 @@ def build_report(
     for p in rows:
         st = compute_product_status(p, reference_date, soon_days)
         status_counts[st] = status_counts.get(st, 0) + 1
-        cat_counts[p.category] = cat_counts.get(p.category, 0) + 1
-        info = {"id": p.id, "name": p.name, "category": p.category,
+        category = normalize_category(p.category)
+        cat_counts[category] = cat_counts.get(category, 0) + 1
+        info = {"id": p.id, "name": p.name, "category": category,
                 "expiry_date": p.expiry_date.isoformat() if p.expiry_date else None,
                 "status": st, "trust_score": p.trust_score}
         if st == "EXPIRED":

@@ -47,7 +47,11 @@ from backend.database import Base, SessionLocal, engine, ensure_schema_compatibi
 from backend.main import app  # noqa: E402
 from backend.models import Notification, Product, ProductImage, Scan, User, UserSettings  # noqa: E402
 from backend.security import hash_password  # noqa: E402
+from backend.services.category_classifier import classify_category  # noqa: E402
+from backend.services.evidence_fusion import AnalysisResult  # noqa: E402
+from backend.services.media_token import make_image_token  # noqa: E402
 from backend.services.ocr_service import OcrLine  # noqa: E402
+import backend.routers.scans as scans_router  # noqa: E402
 from backend.services.product_extraction import extract_product_fields  # noqa: E402
 from backend.services.reminder_service import process_reminders  # noqa: E402
 
@@ -127,7 +131,7 @@ def test_four_category_classification_and_weak_evidence_fallback():
     cases = {
         "Almond Milk": "Food",
         "Paracetamol Tablets": "Medicine",
-        "Moisturizer Face Cream": "Cosmetic",
+        "Moisturizer Face Cream": "Cosmetics",
         "Unknown Widget": "Other",
     }
     for text, expected in cases.items():
@@ -142,12 +146,12 @@ def test_four_category_classification_and_weak_evidence_fallback():
 
 def test_legacy_category_is_accepted_and_normalised_on_dashboard():
     cookies, headers = _register()
-    _create(cookies, headers, name="Legacy Cream", category="Cosmetics",
+    _create(cookies, headers, name="Legacy Cream", category="Personal Care",
             expiry_date=(TODAY + timedelta(days=20)).isoformat())
     data = _dashboard(cookies)
     counts = {row["category"]: row for row in data["category_breakdown"]}
-    assert counts["Cosmetic"]["count"] == 1
-    assert "Cosmetics" not in counts
+    assert counts["Cosmetics"]["count"] == 1
+    assert "Cosmetic" not in counts
 
 
 # --------------------------------------------------------------------------- #
@@ -206,11 +210,11 @@ def test_dashboard_active_upcoming_overdue_windows_and_percentages():
     counts = {row["category"]: row for row in data["category_breakdown"]}
     assert counts["Food"]["count"] == 2
     assert counts["Medicine"]["count"] == 1
-    assert counts["Cosmetic"]["count"] == 2
+    assert counts["Cosmetics"]["count"] == 2
     assert counts["Other"]["count"] == 0
     assert counts["Food"]["percentage"] == 40.0
     assert counts["Medicine"]["percentage"] == 20.0
-    assert counts["Cosmetic"]["percentage"] == 40.0
+    assert counts["Cosmetics"]["percentage"] == 40.0
 
 
 def test_unconfirmed_expiry_is_active_but_never_upcoming():
@@ -337,7 +341,7 @@ def test_confirm_without_expiry_saves_verification_required_product():
     scan_id, _ = _make_scan_with_image(user_id, None)
 
     r = client.post(f"/api/scans/{scan_id}/confirm", json={
-        "name": "Mystery Lotion", "category": "Cosmetic",
+        "name": "Mystery Lotion", "category": "Cosmetics",
     }, cookies=cookies, headers=headers)
     assert r.status_code == 201, r.text
     product_id = r.json()["product_id"]
@@ -453,3 +457,112 @@ def test_schema_upgrade_adds_batch_number_without_reset():
         legacy.dispose()
         for suffix in ("", "-wal", "-shm"):
             Path(str(tmp) + suffix).unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# 9. Task 7: category ambiguity, signed images and failure retention
+# --------------------------------------------------------------------------- #
+def _png_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (160, 120), (110, 150, 200)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _fake_analysis(reference_date, *, needs_category=False, **kwargs) -> AnalysisResult:
+    return AnalysisResult(
+        status="SAFE", trust_score=88, mfg_date=None,
+        expiry_date=TODAY + timedelta(days=12), expiry_precision="day",
+        date_role="expiry", derived_explanation="", ambiguous=False,
+        explanation="Test analysis.", qualities=[], ocr_lines=[], candidates=[],
+        stages=[], score_breakdown=[], reference_date=reference_date,
+        ocr_engine="test", product_name="Task Seven Product", category="Cosmetics",
+        category_confidence=0.9, category_source="ambiguous" if needs_category else "ocr_keyword",
+        category_needs_confirmation=needs_category,
+        category_scores={"Food": 0.9, "Cosmetics": 1.0} if needs_category else {},
+        category_evidence=["test evidence"] if needs_category else [],
+    )
+
+
+def test_category_classifier_requires_confirmation_for_conflict():
+    result = classify_category([_line("milk face cream")])
+    assert result.needs_confirmation is True
+    assert result.source == "ambiguous"
+    weak = classify_category([_line("Milk", confidence=0.2)])
+    assert weak.category == "Other" and weak.confidence == 0.0 and weak.source == "default"
+
+
+def test_signed_image_urls_and_analysis_failure_retention(monkeypatch):
+    cookies, headers = _register()
+
+    def ok_analysis(paths, reference_date, **kwargs):
+        return _fake_analysis(reference_date)
+
+    monkeypatch.setattr(scans_router, "analyze_images", ok_analysis)
+    r = client.post("/api/scans/analyze",
+                    files=[("files", ("label.png", _png_bytes(), "image/png"))],
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 201, r.text
+    data = r.json()
+    assert data["analysis_ok"] is True
+    assert len(data["image_urls"]) == 1 and "token=" in data["image_urls"][0]
+    anonymous = TestClient(app, raise_server_exceptions=False)
+    assert anonymous.get(data["image_urls"][0]).status_code == 200
+    assert anonymous.get(f"/api/scans/images/{data['image_ids'][0]}").status_code == 404
+    assert anonymous.get(data["image_urls"][0].replace("token=", "token=bad")).status_code == 404
+
+    other_cookies, _ = _register()
+    other_client = TestClient(app, raise_server_exceptions=False)
+    assert other_client.get(f"/api/scans/images/{data['image_ids'][0]}",
+                            cookies=other_cookies).status_code == 404
+
+    def broken_analysis(paths, reference_date, **kwargs):
+        raise RuntimeError("OCR engine unavailable")
+
+    monkeypatch.setattr(scans_router, "analyze_images", broken_analysis)
+    failed = client.post("/api/scans/analyze",
+                         files=[("files", ("broken.png", _png_bytes(), "image/png"))],
+                         cookies=cookies, headers=headers)
+    assert failed.status_code == 201, failed.text
+    body = failed.json()
+    assert body["analysis_ok"] is False
+    assert "OCR engine unavailable" in body["error"]
+    assert body["image_urls"] and client.get(body["image_urls"][0]).status_code == 200
+
+    db = SessionLocal()
+    try:
+        row = db.get(ProductImage, body["image_ids"][0])
+        assert row is not None and row.scan_id == body["scan_id"]
+    finally:
+        db.close()
+
+
+def test_ambiguous_category_requires_explicit_confirmation(monkeypatch):
+    cookies, headers = _register()
+
+    def ambiguous_analysis(paths, reference_date, **kwargs):
+        return _fake_analysis(reference_date, needs_category=True)
+
+    monkeypatch.setattr(scans_router, "analyze_images", ambiguous_analysis)
+    r = client.post("/api/scans/analyze",
+                    files=[("files", ("label.png", _png_bytes(), "image/png"))],
+                    cookies=cookies, headers=headers)
+    assert r.status_code == 201, r.text
+    an = r.json()
+    assert an["category_needs_confirmation"] is True
+
+    payload = {
+        "name": "Task Seven Product", "category": "Cosmetics",
+        "expiry_date": an["expiry_date"], "date_confirmed": True,
+    }
+    blocked = client.post(f"/api/scans/{an['scan_id']}/confirm", json=payload,
+                          cookies=cookies, headers=headers)
+    assert blocked.status_code == 409, blocked.text
+
+    payload["category_confirmed"] = True
+    saved = client.post(f"/api/scans/{an['scan_id']}/confirm", json=payload,
+                        cookies=cookies, headers=headers)
+    assert saved.status_code == 201, saved.text
+    product_id = saved.json()["product_id"]
+    stored = client.get(f"/api/products/{product_id}", cookies=cookies)
+    assert stored.status_code == 200
+    assert stored.json()["category"] == "Cosmetics"

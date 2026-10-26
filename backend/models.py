@@ -21,7 +21,9 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
-CATEGORIES = ["Food", "Medicine", "Cosmetic", "Cosmetics", "Personal Care", "Baby Products", "Household", "Other"]
+CANONICAL_CATEGORIES = ["Medicine", "Food", "Cosmetics", "Other"]
+LEGACY_CATEGORIES = ["Cosmetic", "Personal Care", "Baby Products", "Household"]
+CATEGORIES = CANONICAL_CATEGORIES + LEGACY_CATEGORIES
 DATE_ROLES = ["mfg", "expiry", "best_before", "packed_on", "shelf_life", "unknown"]
 STATUSES = ["SAFE", "EXPIRING_SOON", "EXPIRED", "VERIFICATION_REQUIRED"]
 
@@ -114,6 +116,11 @@ class ProductImage(Base):
     scan_id: Mapped[int | None] = mapped_column(ForeignKey("scans.id", ondelete="CASCADE"), nullable=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     stored_name: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
+    # Optional EXIF-corrected display copy. The original bytes are always kept
+    # under stored_name; this is only an additional, browser-friendly variant.
+    processed_name: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    processed_mime: Mapped[str] = mapped_column(String(60), default="", server_default="")
+    processed_size: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     original_name: Mapped[str] = mapped_column(String(255), default="")
     mime_type: Mapped[str] = mapped_column(String(60), default="")
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
@@ -138,6 +145,9 @@ class Scan(Base):
     )
     product_name: Mapped[str] = mapped_column(String(200), default="")
     category: Mapped[str] = mapped_column(String(40), default="Other")
+    category_needs_confirmation: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0"
+    )
     status: Mapped[str] = mapped_column(String(30), default="VERIFICATION_REQUIRED", index=True)
     trust_score: Mapped[int] = mapped_column(Integer, default=0)
     mfg_date: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -236,6 +246,28 @@ class ReminderDelivery(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class ScanJob(Base):
+    """Durable background analysis job.
+
+    Images are saved before the job starts, so closing the browser never loses
+    the upload. Status/progress are honest values written by the worker.
+    """
+    __tablename__ = "scan_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)  # queued|running|done|failed|cancelled
+    stage: Mapped[str] = mapped_column(String(60), default="Queued")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    scan_id: Mapped[int | None] = mapped_column(ForeignKey("scans.id", ondelete="SET NULL"), nullable=True)
+    image_ids: Mapped[str] = mapped_column(Text, default="[]")
+    result: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    reference_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class UserSettings(Base):
     __tablename__ = "user_settings"
 
@@ -250,6 +282,8 @@ class UserSettings(Base):
     sms_expiry_alert: Mapped[bool] = mapped_column(Boolean, default=True)   # product EXPIRED event
     sms_warning_scans: Mapped[bool] = mapped_column(Boolean, default=False)  # scan VERIFICATION_REQUIRED
     default_category: Mapped[str] = mapped_column(String(40), default="Other")
+    # IANA timezone used to decide "today" for expiry status and reminders.
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
     theme: Mapped[str] = mapped_column(String(20), default="light")
     simple_mode: Mapped[bool] = mapped_column(Boolean, default=False)
     high_contrast: Mapped[bool] = mapped_column(Boolean, default=False)

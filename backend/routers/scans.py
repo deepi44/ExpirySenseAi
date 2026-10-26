@@ -3,25 +3,38 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import re
+import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from PIL import Image
+from fastapi import (
+    APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request,
+    Response, UploadFile, status,
+)
+from PIL import Image, ImageOps
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
-from ..dependencies import CurrentUser, CurrentUserSettings, DbDep
-from ..models import ActivityLog, DateCandidate, OcrEvidence, Product, ProductImage, Scan
-from ..routers.products import _recompute_status
-from ..schemas import AnalyzeOut, ConfirmScanIn, ScanDetailOut, ScanOut
-from ..services.evidence_fusion import analyze_images
+from ..database import SessionLocal
+from ..dependencies import CurrentUser, CurrentUserSettings, DbDep, get_optional_user
+from ..models import (
+    ActivityLog, DateCandidate, OcrEvidence, Product, ProductImage, Scan, ScanJob,
+    User, UserSettings,
+)
+from ..routers.products import _recompute_status, run_user_reminders
+from ..schemas import AnalyzeOut, ConfirmScanIn, ScanDetailOut, ScanJobOut, ScanOut
+from ..services.category_classifier import normalize_category
+from ..services.evidence_fusion import AnalysisResult, Stage, analyze_images
+from ..services.media_token import make_image_token, verify_image_token
+from ..services.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/scans", tags=["scans"])
@@ -68,6 +81,7 @@ def _validate_and_decode(file: UploadFile, data: bytes, index: int) -> tuple[np.
         probe = Image.open(io.BytesIO(data))
         probe.verify()                  # structural integrity check
         img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)   # phone photos carry orientation tags
         img.load()                      # forces full decode; raises on corrupt data
     except HTTPException:
         raise
@@ -84,15 +98,21 @@ def _validate_and_decode(file: UploadFile, data: bytes, index: int) -> tuple[np.
                             detail=f"File {index + 1}: image has too many pixels "
                                    f"({width * height} > {settings.max_image_pixels}).")
 
-    arr = np.frombuffer(data, dtype=np.uint8)
-    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if decoded is None:
-        raise HTTPException(status_code=422,
-                            detail=f"File {index + 1}: OpenCV could not decode the image.")
+    # Convert once to the BGR array used by the analysis pipeline. This replaces
+    # a second cv2.imdecode of the same bytes and keeps EXIF orientation correct.
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    raw = np.array(img)
+    if raw.ndim == 2:
+        decoded = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+    else:
+        decoded = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
     return decoded, mime, width, height
 
 
-def _save_uploads(db, user_id: int, files: list[UploadFile]) -> list[ProductImage]:
+def _save_uploads(
+    db, user_id: int, files: list[UploadFile]
+) -> tuple[list[ProductImage], list[np.ndarray], list[dict]]:
     max_files = settings.max_upload_files
     if not files:
         raise HTTPException(status_code=422, detail="Attach at least one image.")
@@ -102,9 +122,11 @@ def _save_uploads(db, user_id: int, files: list[UploadFile]) -> list[ProductImag
 
     settings.upload_path.mkdir(parents=True, exist_ok=True)
     saved: list[ProductImage] = []
+    arrays: list[np.ndarray] = []
+    metas: list[dict] = []
     for index, f in enumerate(files):
         data = f.file.read()
-        _, mime, w, h = _validate_and_decode(f, data, index)
+        decoded, mime, w, h = _validate_and_decode(f, data, index)
         digest = hashlib.sha256(data).hexdigest()
         ext = ALLOWED_MIME.get(mime, ".jpg")
         # random stored name: unguessable, never derived from user input (path traversal safe)
@@ -113,58 +135,144 @@ def _save_uploads(db, user_id: int, files: list[UploadFile]) -> list[ProductImag
         tmp = dest.with_suffix(dest.suffix + ".part")
         tmp.write_bytes(data)
         tmp.replace(dest)
+
+        # Optional EXIF-corrected, browser-friendly display copy. The original
+        # bytes above are always preserved; if this step fails we simply serve
+        # the original instead of failing the upload.
+        processed_name = ""
+        processed_mime = ""
+        processed_size = 0
+        try:
+            display = Image.fromarray(cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB))
+            display.thumbnail((1600, 1600), Image.LANCZOS)
+            processed_name = uuid.uuid4().hex + ".jpg"
+            pdest = settings.upload_path / processed_name
+            ptmp = pdest.with_suffix(pdest.suffix + ".part")
+            display.save(ptmp, format="JPEG", quality=88, optimize=True)
+            ptmp.replace(pdest)
+            processed_mime = "image/jpeg"
+            processed_size = pdest.stat().st_size
+        except Exception:
+            logger.warning("Could not create display copy for image %s", index, exc_info=True)
+            processed_name = ""
+
         img_row = ProductImage(
             user_id=user_id, stored_name=stored,
+            processed_name=processed_name, processed_mime=processed_mime,
+            processed_size=processed_size,
             original_name=SAFE_NAME_RE.sub("_", (f.filename or f"image{index}{ext}")[:200]),
             mime_type=mime, size_bytes=len(data), width=w, height=h, sha256=digest,
         )
         db.add(img_row)
         saved.append(img_row)
-    db.commit()
+        arrays.append(decoded)
+        metas.append({"index": index, "name": img_row.original_name,
+                      "width": w, "height": h, "bytes": len(data)})
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        # Keep the files: they are the only copy of the user's upload. The API
+        # reports the failure honestly so the client can retry.
+        logger.exception("Could not persist uploaded images for user %s", user_id)
+        raise HTTPException(
+            status_code=500,
+            detail=("Your photos were received but the upload record could not be "
+                    "saved. Please retry. No analysis result was created."),
+        ) from exc
     for row in saved:
         db.refresh(row)
-    return saved
+    return saved, arrays, metas
 
 
-@router.post("/analyze", response_model=AnalyzeOut, status_code=status.HTTP_201_CREATED)
-def analyze_upload(
-    request: Request,
-    user: CurrentUser,
-    db: DbDep,
-    settings_row: CurrentUserSettings,
-    files: list[UploadFile] = File(...),
-    reference_date: str | None = Form(default=None),
-):
-    """Accept 1..3 images, run the real OpenCV+EasyOCR pipeline, persist a pending scan."""
-    saved_images = _save_uploads(db, user.id, files)
-
-    ref = None
-    if reference_date:
+def delete_image_files(img: ProductImage) -> None:
+    """Remove both original and display files for one image row (best effort)."""
+    for name in (img.stored_name, getattr(img, "processed_name", "")):
+        if not name or len(name) < 5:
+            continue
+        fp = settings.upload_path / name
         try:
-            ref = datetime.strptime(reference_date, "%Y-%m-%d").date()
-        except ValueError:
-            ref = None
-    from datetime import date as _date
-    ref = ref or _date.today()
+            if fp.is_file() and settings.upload_path.resolve() in fp.resolve().parents:
+                fp.unlink()
+        except OSError:
+            logger.warning("Could not delete image file %s", fp)
 
+
+def _analysis_failure_result(ref, default_category: str, exc: Exception) -> AnalysisResult:
+    """A truthful failed-analysis result that keeps uploaded images inspectable."""
+    return AnalysisResult(
+        status="VERIFICATION_REQUIRED", trust_score=0, mfg_date=None,
+        expiry_date=None, expiry_precision="day", date_role="unknown",
+        derived_explanation="", ambiguous=True,
+        explanation=("Image analysis failed, but your photos were saved. "
+                     "Retry the scan or enter the product details manually."),
+        qualities=[], ocr_lines=[], candidates=[],
+        stages=[Stage("analysis_error", "Analysis error", "error",
+                      f"{type(exc).__name__}: {exc}")],
+        score_breakdown=[], reference_date=ref, ocr_engine="error",
+        category=normalize_category(default_category), analysis_ok=False,
+        category_needs_confirmation=True,
+        error=f"{type(exc).__name__}: {exc}",
+    )
+
+
+_analysis_semaphore = threading.Semaphore(1)
+
+
+class AnalysisCancelled(Exception):
+    """Raised by a job callback after the user cancels before persistence."""
+
+
+def _reference_date(value: str | None, settings_row) -> date:
+    if value:
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    return local_today(getattr(settings_row, "timezone", None))
+
+
+def _load_uploaded_image(path: Path) -> np.ndarray:
+    """Decode a stored original with EXIF orientation applied."""
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im)
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        raw = np.array(im)
+    if raw.ndim == 2:
+        return cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+    return cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
+
+
+def _persist_analysis(
+    db, user_id: int, settings_row, saved_images: list[ProductImage],
+    decoded_images: list[np.ndarray], image_meta: list[dict], ref,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[Scan, AnalysisResult]:
+    """Run the pipeline and persist one pending scan with all its evidence."""
     paths = [settings.upload_path / img.stored_name for img in saved_images]
     try:
         result = analyze_images(paths, reference_date=ref,
                                 soon_days=settings_row.expiry_soon_days,
-                                default_category=settings_row.default_category)
+                                default_category=settings_row.default_category,
+                                images=decoded_images, image_meta=image_meta,
+                                progress_cb=progress_cb)
+    except AnalysisCancelled:
+        raise
     except Exception as exc:
-        logger.exception("analysis pipeline crashed")
-        for img in saved_images:
-            (settings.upload_path / img.stored_name).unlink(missing_ok=True)
-            db.delete(img)
-        db.commit()
-        raise HTTPException(status_code=500,
-                            detail=f"Image analysis failed: {type(exc).__name__}: {exc}") from exc
+        # Never delete the user's upload because OCR/analysis failed. Persist a
+        # real failed scan so the images stay inspectable and can be retried or
+        # completed manually.
+        logger.exception("analysis pipeline crashed; keeping uploaded images")
+        result = _analysis_failure_result(ref, settings_row.default_category, exc)
 
     scan = Scan(
-        user_id=user.id,
+        user_id=user_id,
         product_name=(result.product_name or "")[:200],
-        category=result.category or settings_row.default_category,
+        category=normalize_category(
+            result.category or settings_row.default_category
+        ),
+        category_needs_confirmation=result.category_needs_confirmation,
         status=result.status, trust_score=result.trust_score,
         mfg_date=result.mfg_date, expiry_date=result.expiry_date,
         expiry_precision=result.expiry_precision, date_role=result.date_role,
@@ -174,31 +282,47 @@ def analyze_upload(
         reference_date=ref,
     )
     db.add(scan)
-    db.flush()
-    for img in saved_images:
-        img.scan_id = scan.id
-    for line in result.ocr_lines:
-        db.add(OcrEvidence(scan_id=scan.id, image_index=line.image_index,
-                           variant=line.variant, text=line.text,
-                           confidence=line.confidence, bbox=line.bbox or None))
-    for cand in result.candidates:
-        db.add(DateCandidate(
-            scan_id=scan.id, image_index=cand.image_index, raw_text=cand.raw_text,
-            parsed_date=cand.parsed_date, precision=cand.precision, role=cand.role,
-            role_confidence=cand.role_confidence, ambiguous=cand.ambiguous,
-            ocr_confidence=cand.ocr_confidence, source=cand.source,
-            reason=cand.reason, bbox=cand.bbox,
-        ))
-    db.add(ActivityLog(user_id=user.id, action="scan_analyze", entity_type="scan",
-                       entity_id=str(scan.id),
-                       detail=f"Analyzed {len(saved_images)} image(s) -> {result.status}"))
-    db.commit()
-    db.refresh(scan)
+    try:
+        db.flush()
+        for img in saved_images:
+            img.scan_id = scan.id
+        for line in result.ocr_lines:
+            db.add(OcrEvidence(scan_id=scan.id, image_index=line.image_index,
+                               variant=line.variant, text=line.text,
+                               confidence=line.confidence, bbox=line.bbox or None))
+        for cand in result.candidates:
+            db.add(DateCandidate(
+                scan_id=scan.id, image_index=cand.image_index, raw_text=cand.raw_text,
+                parsed_date=cand.parsed_date, precision=cand.precision, role=cand.role,
+                role_confidence=cand.role_confidence, ambiguous=cand.ambiguous,
+                ocr_confidence=cand.ocr_confidence, source=cand.source,
+                reason=cand.reason, bbox=cand.bbox,
+            ))
+        db.add(ActivityLog(user_id=user_id, action="scan_analyze", entity_type="scan",
+                           entity_id=str(scan.id),
+                           detail=f"Analyzed {len(saved_images)} image(s) -> {result.status}"))
+        db.commit()
+        db.refresh(scan)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Could not persist scan after upload")
+        raise HTTPException(
+            status_code=500,
+            detail=("Your photos were uploaded but the scan record could not be "
+                    "saved. Please retry the analysis."),
+        ) from exc
+    return scan, result
 
+
+def _analyze_out(scan: Scan, result: AnalysisResult,
+                 saved_images: list[ProductImage], ref) -> AnalyzeOut:
     return AnalyzeOut(
         scan_id=scan.id, product_name=result.product_name, category=result.category,
         category_confidence=result.category_confidence,
         category_source=result.category_source,
+        category_needs_confirmation=result.category_needs_confirmation,
+        category_scores=result.category_scores,
+        category_evidence=result.category_evidence,
         product_name_confidence=result.product_name_confidence,
         batch_number=result.batch_number, extraction_score=result.extraction_score,
         brand=result.brand, brand_confidence=result.brand_confidence,
@@ -216,8 +340,203 @@ def analyze_upload(
         stages=[s.as_dict() for s in result.stages],
         score_breakdown=result.score_breakdown,
         image_ids=[img.id for img in saved_images],
+        image_urls=[f"/api/scans/images/{img.id}?token={make_image_token(img.user_id, img.id)}"
+                    for img in saved_images],
         reference_date=ref, ocr_engine=result.ocr_engine,
+        analysis_ok=result.analysis_ok, error=result.error,
     )
+
+
+@router.post("/analyze", response_model=AnalyzeOut, status_code=status.HTTP_201_CREATED)
+def analyze_upload(
+    request: Request,
+    user: CurrentUser,
+    db: DbDep,
+    settings_row: CurrentUserSettings,
+    files: list[UploadFile] = File(...),
+    reference_date: str | None = Form(default=None),
+):
+    """Synchronous scan (kept for API clients and tests). UI uses /jobs."""
+    saved_images, decoded_images, image_meta = _save_uploads(db, user.id, files)
+    ref = _reference_date(reference_date, settings_row)
+    scan, result = _persist_analysis(
+        db, user.id, settings_row, saved_images, decoded_images, image_meta, ref
+    )
+    return _analyze_out(scan, result, saved_images, ref)
+
+
+@router.post("/jobs", status_code=status.HTTP_202_ACCEPTED)
+def create_scan_job(
+    background_tasks: BackgroundTasks,
+    user: CurrentUser,
+    db: DbDep,
+    settings_row: CurrentUserSettings,
+    files: list[UploadFile] = File(...),
+    reference_date: str | None = Form(default=None),
+):
+    """Save the photos immediately, then analyze in the background.
+
+    The response returns before OCR starts, so the browser can show real stage
+    progress and survive a page reload without losing the upload.
+    """
+    saved_images, _decoded, _meta = _save_uploads(db, user.id, files)
+    ref = _reference_date(reference_date, settings_row)
+    job = ScanJob(
+        user_id=user.id, status="queued", stage="Queued", progress=0,
+        image_ids=json.dumps([img.id for img in saved_images]),
+        reference_date=ref,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    background_tasks.add_task(_run_scan_job, job.id)
+    return {
+        "job_id": job.id, "status": job.status, "stage": job.stage, "progress": 0,
+        "image_ids": [img.id for img in saved_images],
+        "image_urls": [f"/api/scans/images/{img.id}?token="
+                       f"{make_image_token(img.user_id, img.id)}" for img in saved_images],
+        "reference_date": ref.isoformat(),
+    }
+
+
+@router.get("/jobs/{job_id}", response_model=ScanJobOut)
+def get_scan_job(job_id: int, user: CurrentUser, db: DbDep):
+    job = db.get(ScanJob, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    result = None
+    if job.result:
+        try:
+            result = json.loads(job.result)
+        except (TypeError, ValueError):
+            result = None
+    return ScanJobOut(
+        id=job.id, status=job.status, stage=job.stage, progress=job.progress,
+        scan_id=job.scan_id, result=result, error=job.error, created_at=job.created_at,
+    )
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_scan_job(job_id: int, user: CurrentUser, db: DbDep):
+    job = db.get(ScanJob, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    if job.status in ("queued", "running"):
+        job.status = "cancelled"
+        job.stage = "Cancelled"
+        db.commit()
+    return {"job_id": job.id, "status": job.status, "stage": job.stage}
+
+
+def _cleanup_cancelled_job(db, job_id: int) -> None:
+    job = db.get(ScanJob, job_id)
+    if job is None:
+        return
+    job.status = "cancelled"
+    job.stage = "Cancelled"
+    try:
+        ids = [int(x) for x in json.loads(job.image_ids or "[]")]
+    except (TypeError, ValueError):
+        ids = []
+    if ids:
+        rows = db.execute(select(ProductImage).where(
+            ProductImage.id.in_(ids),
+            ProductImage.user_id == job.user_id,
+            ProductImage.scan_id.is_(None),
+            ProductImage.product_id.is_(None),
+        )).scalars().all()
+        for img in rows:
+            delete_image_files(img)
+            db.delete(img)
+    db.commit()
+
+
+def _run_scan_job(job_id: int) -> None:
+    """Background worker. Uses its own session and serializes heavy OCR runs."""
+    with _analysis_semaphore:
+        db = SessionLocal()
+        try:
+            job = db.get(ScanJob, job_id)
+            if job is None:
+                return
+            if job.status == "cancelled":
+                _cleanup_cancelled_job(db, job_id)
+                return
+            if job.status != "queued":
+                return
+            job.status = "running"
+            job.stage = "Starting"
+            job.progress = 2
+            db.commit()
+
+            user = db.get(User, job.user_id)
+            settings_row = db.get(UserSettings, job.user_id)
+            if settings_row is None:
+                settings_row = UserSettings(user_id=job.user_id)
+                db.add(settings_row)
+                db.commit()
+                db.refresh(settings_row)
+            if user is None:
+                raise RuntimeError("Account no longer exists.")
+
+            try:
+                image_ids = [int(x) for x in json.loads(job.image_ids or "[]")]
+            except (TypeError, ValueError):
+                image_ids = []
+            images = db.execute(select(ProductImage).where(
+                ProductImage.id.in_(image_ids),
+                ProductImage.user_id == job.user_id,
+            ).order_by(ProductImage.id)).scalars().all()
+            if not images:
+                raise RuntimeError("Uploaded images are missing; please scan again.")
+
+            decoded: list[np.ndarray] = []
+            metas: list[dict] = []
+            for img in images:
+                decoded.append(_load_uploaded_image(settings.upload_path / img.stored_name))
+                metas.append({"index": len(metas), "name": img.original_name,
+                              "width": img.width, "height": img.height,
+                              "bytes": img.size_bytes})
+
+            ref = job.reference_date or local_today(
+                getattr(settings_row, "timezone", None))
+
+            def report(pct: int, label: str) -> None:
+                current = db.get(ScanJob, job_id)
+                if current is None or current.status == "cancelled":
+                    raise AnalysisCancelled()
+                current.progress = max(0, min(99, int(pct)))
+                current.stage = label
+                db.commit()
+
+            scan, result = _persist_analysis(
+                db, job.user_id, settings_row, images, decoded, metas, ref,
+                progress_cb=report,
+            )
+            payload = _analyze_out(scan, result, images, ref).model_dump(mode="json")
+            job = db.get(ScanJob, job_id)
+            if job is None:
+                return
+            job.status = "done"
+            job.stage = "Complete"
+            job.progress = 100
+            job.scan_id = scan.id
+            job.result = json.dumps(payload)
+            db.commit()
+        except AnalysisCancelled:
+            db.rollback()
+            _cleanup_cancelled_job(db, job_id)
+        except Exception as exc:
+            db.rollback()
+            logger.exception("Scan job %s failed", job_id)
+            job = db.get(ScanJob, job_id)
+            if job is not None:
+                job.status = "failed"
+                job.stage = "Failed"
+                job.error = f"{type(exc).__name__}: {exc}"
+                db.commit()
+        finally:
+            db.close()
 
 
 @router.post("/{scan_id}/confirm", status_code=status.HTTP_201_CREATED)
@@ -250,6 +569,17 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
                                "explicitly before saving.", "requires_confirmation": True},
         )
 
+    category_changed = (
+        normalize_category(payload.category) != normalize_category(scan.category)
+    )
+    if scan.category_needs_confirmation and not category_changed and not payload.category_confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "The category evidence was ambiguous. Choose a category or "
+                               "confirm the suggested one before saving.",
+                    "requires_category_confirmation": True},
+        )
+
     batch = payload.batch_number.strip()
     batch_key = hashlib.sha256(
         f"{payload.name}|{payload.expiry_date}|{payload.category}|{batch}".encode()).hexdigest()[:32]
@@ -258,7 +588,15 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
         scan.product_id = existing.id
         scan.product_name = payload.name
         scan.category = payload.category
+        scan.category_needs_confirmation = False
         scan.outcome = "saved"
+        # Keep the new photos: attach this scan's unassigned images to the
+        # existing product instead of leaving them orphaned.
+        for img in db.execute(select(ProductImage).where(
+                ProductImage.scan_id == scan.id,
+                ProductImage.user_id == user.id,
+                ProductImage.product_id.is_(None))).scalars():
+            img.product_id = existing.id
         db.commit()
         response.status_code = status.HTTP_200_OK
         return {"product_id": existing.id, "scan_id": scan.id, "status": existing.status,
@@ -291,7 +629,7 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
         reminder_enabled=payload.reminder_enabled, batch_key=batch_key,
         scan_count=1,
     )
-    _recompute_status(product, settings_row.expiry_soon_days)
+    _recompute_status(product, settings_row.expiry_soon_days, local_today(getattr(settings_row, "timezone", None)))
     db.add(product)
     try:
         db.flush()
@@ -313,6 +651,7 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
     scan.product_id = product.id
     scan.product_name = payload.name
     scan.category = payload.category
+    scan.category_needs_confirmation = False
     scan.outcome = "saved"
     if date_changed:
         scan.expiry_date = payload.expiry_date
@@ -321,6 +660,10 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
                        entity_id=str(product.id), detail=f"Saved '{payload.name}' from scan {scan.id}"))
     db.commit()
     db.refresh(product)
+    try:
+        run_user_reminders(db, user.id)
+    except Exception:
+        logger.exception("Could not generate reminders for user %s", user.id)
     response.status_code = status.HTTP_201_CREATED
     return {"product_id": product.id, "scan_id": scan.id,
             "status": product.status, "message": "Product saved.", "already_saved": False}
@@ -346,18 +689,12 @@ def delete_scan(scan_id: int, user: CurrentUser, db: DbDep):
         raise HTTPException(status_code=404, detail="Scan not found.")
     
     # Keep images already attached to a saved product; delete the rest with the scan.
-    from ..config import settings as cfg
     for img in db.execute(select(ProductImage).where(
             ProductImage.scan_id == scan_id, ProductImage.user_id == user.id)).scalars():
         if img.product_id is not None:
             img.scan_id = None
             continue
-        fp = cfg.upload_path / img.stored_name
-        if fp.is_file() and len(img.stored_name) == 32 + 4:
-            try:
-                fp.unlink()
-            except OSError:
-                pass
+        delete_image_files(img)
         db.delete(img)
     
     db.add(ActivityLog(user_id=user.id, action="scan_delete", entity_type="scan",
@@ -377,19 +714,13 @@ def clear_scan_history(user: CurrentUser, db: DbDep):
     
     # Delete scan-only images/files. Images also attached to a saved product are
     # detached from the scan so clearing history never breaks the product record.
-    from ..config import settings as cfg
     for img in db.execute(select(ProductImage).where(ProductImage.user_id == user.id)).scalars():
         if img.scan_id is None:
             continue
         if img.product_id is not None:
             img.scan_id = None
             continue
-        fp = cfg.upload_path / img.stored_name
-        if fp.is_file() and len(img.stored_name) == 32 + 4:
-            try:
-                fp.unlink()
-            except OSError:
-                pass
+        delete_image_files(img)
         db.delete(img)
     
     deleted_count = len(scans)
@@ -440,6 +771,9 @@ def scan_history(
             "derived_explanation": s.derived_explanation, "ambiguous": s.ambiguous,
             "outcome": s.outcome, "created_at": s.created_at,
             "image_ids": [i.id for i in imgs],
+            "image_urls": [f"/api/scans/images/{i.id}?token={make_image_token(i.user_id, i.id)}"
+                           for i in imgs],
+            "category_needs_confirmation": s.category_needs_confirmation,
         })
     return {"items": items, "total": total, "page": page,
             "pages": (total + page_size - 1) // page_size}
@@ -486,7 +820,8 @@ def scan_evidence(scan_id: int, user: CurrentUser, db: DbDep):
             for o in ocr_rows
         ],
         "images": [
-            {"id": i.id, "url": f"/api/scans/images/{i.id}",
+            {"id": i.id,
+             "url": f"/api/scans/images/{i.id}?token={make_image_token(i.user_id, i.id)}",
              "width": i.width, "height": i.height, "original_name": i.original_name}
             for i in imgs
         ],
@@ -494,20 +829,42 @@ def scan_evidence(scan_id: int, user: CurrentUser, db: DbDep):
 
 
 @router.get("/images/{image_id}")
-def get_image(image_id: int, user: CurrentUser, db: DbDep):
-    """Serve an uploaded image only to its owner (no raw filesystem exposure)."""
+def get_image(
+    image_id: int,
+    db: DbDep,
+    user: User | None = Depends(get_optional_user),
+    token: str | None = Query(default=None),
+    variant: str = Query(default="auto", pattern="^(auto|original|display)$"),
+):
+    """Serve an uploaded image only to its owner (no raw filesystem exposure).
+
+    Browser <img> tags cannot send the Supabase Bearer header, so a signed
+    per-image token is also accepted. Ownership is still enforced: the token is
+    bound to the image's user id and cannot be reused for another image.
+    """
     from fastapi.responses import FileResponse
 
     img = db.get(ProductImage, image_id)
-    if img is None or img.user_id != user.id:
+    if img is None:
         raise HTTPException(status_code=404, detail="Image not found.")
-    path = settings.upload_path / img.stored_name
+    token_ok = verify_image_token(token, img.user_id, img.id)
+    if not token_ok and (user is None or img.user_id != user.id):
+        raise HTTPException(status_code=404, detail="Image not found.")
+
+    use_display = bool(getattr(img, "processed_name", "")) and variant != "original"
+    stored = img.processed_name if use_display else img.stored_name
+    media_type = (getattr(img, "processed_mime", "") or "image/jpeg") if use_display else img.mime_type
+    path = settings.upload_path / stored
+    if not path.is_file():
+        # A missing display copy should not break the page; fall back to original.
+        path = settings.upload_path / img.stored_name
+        media_type = img.mime_type
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Image file missing.")
     if settings.upload_path.resolve() not in path.resolve().parents:
         raise HTTPException(status_code=404, detail="Image not found.")
-    return FileResponse(path, media_type=img.mime_type,
-                        headers={"Cache-Control": "private, max-age=3600",
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": "private, max-age=86400" if token_ok else "private, max-age=3600",
                                  "X-Content-Type-Options": "nosniff"})
 
 
@@ -523,13 +880,18 @@ def reanalyze_scan(scan_id: int, user: CurrentUser, db: DbDep,
     if not imgs:
         raise HTTPException(status_code=409, detail="No images are attached to this scan.")
     paths = [settings.upload_path / i.stored_name for i in imgs]
-    ref = old.reference_date or datetime.now(timezone.utc).date()
-    result = analyze_images(paths, reference_date=ref, soon_days=settings_row.expiry_soon_days,
-                            default_category=settings_row.default_category)
+    ref = old.reference_date or local_today(getattr(settings_row, "timezone", None))
+    try:
+        result = analyze_images(paths, reference_date=ref, soon_days=settings_row.expiry_soon_days,
+                                default_category=settings_row.default_category)
+    except Exception as exc:
+        logger.exception("re-analysis crashed; stored images were kept")
+        result = _analysis_failure_result(ref, settings_row.default_category, exc)
 
     scan = Scan(
         user_id=user.id, product_name=(result.product_name or old.product_name)[:200],
         category=result.category or old.category,
+        category_needs_confirmation=result.category_needs_confirmation,
         status=result.status, trust_score=result.trust_score,
         mfg_date=result.mfg_date, expiry_date=result.expiry_date,
         expiry_precision=result.expiry_precision, date_role=result.date_role,
@@ -557,6 +919,9 @@ def reanalyze_scan(scan_id: int, user: CurrentUser, db: DbDep,
         scan_id=scan.id, product_name=result.product_name, category=result.category,
         category_confidence=result.category_confidence,
         category_source=result.category_source,
+        category_needs_confirmation=result.category_needs_confirmation,
+        category_scores=result.category_scores,
+        category_evidence=result.category_evidence,
         product_name_confidence=result.product_name_confidence,
         batch_number=result.batch_number, extraction_score=result.extraction_score,
         brand=result.brand, brand_confidence=result.brand_confidence,
@@ -574,7 +939,10 @@ def reanalyze_scan(scan_id: int, user: CurrentUser, db: DbDep,
         stages=[s.as_dict() for s in result.stages],
         score_breakdown=result.score_breakdown,
         image_ids=[i.id for i in imgs],
+        image_urls=[f"/api/scans/images/{i.id}?token={make_image_token(i.user_id, i.id)}"
+                    for i in imgs],
         reference_date=ref, ocr_engine=result.ocr_engine,
+        analysis_ok=result.analysis_ok, error=result.error,
     )
 
 

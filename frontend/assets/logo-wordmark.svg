@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 236 48" role="img" aria-label="ExpirySense AI">
+  <g transform="translate(1 1) scale(.71875)">
+    <rect width="64" height="64" rx="15" fill="#0f766e"/>
+    <path d="M24 13.2a1.9 1.9 0 0 1 1.9 1.9v2.4h-3.8v-2.4A1.9 1.9 0 0 1 24 13.2Z" fill="#5eead4"/>
+    <path d="M40 13.2a1.9 1.9 0 0 1 1.9 1.9v2.4h-3.8v-2.4a1.9 1.9 0 0 1 1.9-1.9Z" fill="#5eead4"/>
+    <path d="M17 22a7 7 0 0 1 7-7h16a7 7 0 0 1 7 7v10.4c0 9.7-7.6 17-15 21.6-7.4-4.6-15-11.9-15-21.6Z" fill="#ffffff"/>
+    <g fill="#0f766e">
+      <rect x="22.5" y="31.5" width="7" height="6" rx="1.7"/>
+      <rect x="34.5" y="31.5" width="7" height="6" rx="1.7"/>
+      <rect x="22.5" y="39.5" width="7" height="6" rx="1.7"/>
+    </g>
+    <rect x="34.5" y="39.5" width="7" height="6" rx="1.7" fill="#22c55e"/>
+    <rect x="19" y="26.2" width="26" height="2.6" rx="1.3" fill="#22c55e"/>
+  </g>
+  <text x="58" y="29.5" font-family="Segoe UI, system-ui, -apple-system, Arial, sans-serif"
+        font-size="18" font-weight="700" fill="#0f2b26" letter-spacing="-.3">ExpirySense</text>
+  <rect x="162" y="11.5" width="27" height="20" rx="6" fill="#0f766e"/>
+  <text x="175.5" y="26" text-anchor="middle"
+        font-family="Segoe UI, system-ui, -apple-system, Arial, sans-serif"
+        font-size="11.5" font-weight="800" fill="#ffffff" letter-spacing=".3">AI</text>
+  <text x="58" y="41" font-family="Segoe UI, system-ui, -apple-system, Arial, sans-serif"
+        font-size="8.4" font-weight="600" fill="#5a6f68" letter-spacing="1.1">PRODUCT EXPIRY VERIFICATION</text>
+</svg>

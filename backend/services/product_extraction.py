@@ -11,61 +11,17 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .category_classifier import (
+    CANONICAL_CATEGORIES, CategoryResult, classify_category, normalize_category,
+)
 from .date_validation import parse_date_from_text
 from .expiry_detection import find_role_keywords
 from .ocr_service import OcrLine
 
-# Keyword -> weight. The classifier emits only the four product categories the
-# workflow requires: Medicine, Cosmetic, Food and Other. Legacy category names
-# (Cosmetics, Personal Care, Baby Products, Household) are still accepted by the
-# API so existing saved products keep working, but new detections are normalised
-# into the four primary categories.
-CATEGORY_KEYWORDS: dict[str, dict[str, float]] = {
-    "Food": {
-        "milk": 1.0, "juice": 1.0, "yogurt": 1.0, "yoghurt": 1.0, "curd": 1.0,
-        "cheese": 1.0, "butter": 1.0, "ice cream": 1.0, "bread": 1.0, "rice": 1.0,
-        "flour": 1.0, "cereal": 1.0, "biscuit": 1.0, "cookie": 1.0, "chocolate": 1.0,
-        "candy": 1.0, "snack": 1.0, "chips": 1.0, "tea": 0.8, "coffee": 0.8,
-        "water": 0.7, "oil": 0.8, "sauce": 1.0, "ketchup": 1.0, "jam": 1.0,
-        "honey": 1.0, "egg": 0.9, "meat": 1.0, "chicken": 1.0, "fish": 1.0,
-        "fruit": 1.0, "vegetable": 1.0, "salt": 0.8, "sugar": 0.8, "pasta": 1.0,
-        "noodle": 1.0, "soup": 1.0, "beverage": 1.0, "drink": 1.0, "soda": 1.0,
-        "beer": 1.0, "wine": 1.0, "protein": 0.7, "organic": 0.5, "food": 0.9,
-        "almond": 0.7, "soy": 0.7, "oat": 0.7, "wheat": 0.8, "grain": 0.8,
-        "spice": 0.8, "masala": 1.0, "pickle": 1.0, "baby food": 1.0,
-        "formula": 0.9, "infant formula": 1.0,
-    },
-    "Medicine": {
-        "tablet": 1.0, "capsule": 1.0, "syrup": 1.0, "medicine": 1.0, "pharma": 1.0,
-        "paracetamol": 1.0, "ibuprofen": 1.0, "aspirin": 1.0, "antibiotic": 1.0,
-        "vitamin": 1.0, "supplement": 0.9, "ointment": 1.0, "drops": 0.9,
-        "dosage": 0.9, "mg": 0.4, "analgesic": 1.0, "antiseptic": 0.9,
-        "tablets": 1.0, "capsules": 1.0, "inhaler": 1.0,
-    },
-    "Cosmetic": {
-        "lipstick": 1.0, "mascara": 1.0, "foundation": 1.0, "makeup": 1.0,
-        "perfume": 1.0, "serum": 1.0, "sunscreen": 1.0, "moisturizer": 1.0,
-        "moisturiser": 1.0, "cleanser": 1.0, "toner": 1.0, "cosmetic": 1.0,
-        "eyeliner": 1.0, "blush": 1.0, "concealer": 1.0, "nail polish": 1.0,
-        "skincare": 1.0, "skin care": 1.0, "face cream": 1.0, "face wash": 1.0,
-        "shampoo": 1.0, "conditioner": 1.0, "soap": 1.0, "toothpaste": 1.0,
-        "toothbrush": 0.9, "deodorant": 1.0, "body wash": 1.0, "hand wash": 1.0,
-        "sanitizer": 1.0, "sanitiser": 1.0, "razor": 0.8, "shaving": 0.8,
-        "lotion": 1.0, "wet wipes": 0.9, "baby lotion": 1.0, "baby shampoo": 1.0,
-        "baby wipes": 0.8,
-    },
-    "Other": {
-        "detergent": 1.0, "cleaner": 1.0, "dishwash": 1.0, "bleach": 1.0,
-        "disinfectant": 1.0, "paper towel": 1.0, "trash bag": 1.0,
-        "garbage bag": 1.0, "bulb": 0.8, "battery": 0.8, "aluminium foil": 1.0,
-        "foil": 0.7, "household": 1.0, "laundry": 1.0, "fabric softener": 1.0,
-        "diaper": 1.0, "nappy": 1.0, "pacifier": 1.0,
-    },
-}
-
-CATEGORY_NAMES = ["Food", "Medicine", "Cosmetic", "Other"]
-# Below this evidence score a keyword hit is too weak to claim a category.
-CATEGORY_MIN_CONFIDENCE = 0.35
+# The classifier emits only the four canonical product categories: Medicine,
+# Food, Cosmetics and Other. Legacy names (Cosmetic, Personal Care, Baby
+# Products, Household) are read-mapped by the classifier for old records.
+CATEGORY_NAMES = list(CANONICAL_CATEGORIES)
 
 BATCH_RE = re.compile(
     r"\b(?:batch(?:\s*(?:no\.?|number|#))?|b\.?\s*no\.?|lot(?:\s*no\.?)?|code)"
@@ -101,7 +57,10 @@ class ProductFields:
     name_confidence: float = 0.0
     category: str = "Other"
     category_confidence: float = 0.0
-    category_source: str = "default"      # ocr_keyword | default
+    category_source: str = "default"      # ocr_keyword | ambiguous | default
+    category_needs_confirmation: bool = False
+    category_scores: dict[str, float] = field(default_factory=dict)
+    category_evidence: list[str] = field(default_factory=list)
     batch_number: str = ""
     batch_confidence: float = 0.0
     brand: str = ""
@@ -115,6 +74,9 @@ class ProductFields:
             "category": self.category,
             "category_confidence": round(self.category_confidence, 3),
             "category_source": self.category_source,
+            "category_needs_confirmation": self.category_needs_confirmation,
+            "category_scores": {k: round(v, 3) for k, v in self.category_scores.items()},
+            "category_evidence": self.category_evidence,
             "batch_number": self.batch_number,
             "batch_confidence": round(self.batch_confidence, 3),
             "brand": self.brand,
@@ -174,29 +136,8 @@ def _name_plausibility(text: str) -> float:
     return max(0.0, min(1.0, score))
 
 
-def _category_from_lines(lines: list[OcrLine]) -> tuple[str, float, str, list[str]]:
-    best_category = "Other"
-    best_score = 0.0
-    best_evidence: list[str] = []
-    for line in lines:
-        low = _normalise(line.text).lower()
-        if not low:
-            continue
-        for category, keywords in CATEGORY_KEYWORDS.items():
-            hits = [kw for kw in keywords if kw in low]
-            if not hits:
-                continue
-            weight = max(keywords[kw] for kw in hits)
-            # Category confidence uses the real OCR confidence of the evidence.
-            conf = max(0.0, min(1.0, float(line.confidence))) * weight
-            if conf > best_score:
-                best_score = conf
-                best_category = category
-                best_evidence = [f"'{hits[0]}' in OCR text: {line.text!r}"]
-    if best_score <= 0 or best_score < CATEGORY_MIN_CONFIDENCE:
-        # Weak or absent keyword evidence: never force a category.
-        return "Other", 0.0, "default", []
-    return best_category, min(1.0, best_score), "ocr_keyword", best_evidence
+def _category_from_lines(lines: list[OcrLine]) -> CategoryResult:
+    return classify_category(lines)
 
 
 def _batch_from_lines(lines: list[OcrLine]) -> tuple[str, float, list[str]]:
@@ -234,9 +175,12 @@ def extract_product_fields(
     lines: list[OcrLine], default_category: str = "Other"
 ) -> ProductFields:
     """Derive a product name/category/batch from OCR lines without inventing data."""
+    default_category = normalize_category(default_category)
     usable = [ln for ln in lines if _normalise(ln.text)]
     if not usable:
-        return ProductFields(category=default_category)
+        return ProductFields(
+            category=default_category, category_needs_confirmation=True,
+        )
 
     # Name: favour larger text near the top of the label, but require real OCR text.
     heights = [max(1.0, float(ln.bbox[2][1] - ln.bbox[0][1])) for ln in usable if ln.bbox and len(ln.bbox) >= 4]
@@ -270,16 +214,22 @@ def extract_product_fields(
         )
         fields.evidence.append(f"product name line: {text!r}")
 
-    category, category_conf, source, evidence = _category_from_lines(usable)
-    if source == "ocr_keyword":
-        fields.category = category
-        fields.category_confidence = category_conf
-        fields.category_source = source
-        fields.evidence.extend(evidence)
+    cat_result = _category_from_lines(usable)
+    fields.category_scores = cat_result.scores
+    fields.category_evidence = cat_result.evidence
+    if cat_result.source in ("ocr_keyword", "ambiguous"):
+        fields.category = cat_result.category
+        fields.category_confidence = cat_result.confidence
+        fields.category_source = cat_result.source
+        fields.category_needs_confirmation = cat_result.needs_confirmation
+        fields.evidence.extend(cat_result.evidence)
     else:
         fields.category = default_category
         fields.category_confidence = 0.0
         fields.category_source = "default"
+        # No reliable evidence: the default is a guess, so the user must
+        # explicitly confirm or change it instead of saving silently.
+        fields.category_needs_confirmation = True
 
     batch, batch_conf, batch_evidence = _batch_from_lines(usable)
     if batch:
@@ -322,9 +272,15 @@ def compute_field_extraction_score(
     add("product_name", 35, fields.name_confidence,
         f"Product-name evidence confidence {fields.name_confidence:.2f}. "
         "No name is guessed when OCR text is absent.")
-    add("category", 20, fields.category_confidence if fields.category_source == "ocr_keyword" else 0.0,
-        "Category identified from label keywords." if fields.category_source == "ocr_keyword"
-        else "Category not identifiable from the label; manual selection required.")
+    add("category", 20,
+        fields.category_confidence
+        if fields.category_source == "ocr_keyword" and not fields.category_needs_confirmation
+        else 0.0,
+        "Category identified from label keywords."
+        if fields.category_source == "ocr_keyword" and not fields.category_needs_confirmation
+        else ("Category evidence is ambiguous; user confirmation required."
+              if fields.category_needs_confirmation
+              else "Category not identifiable from the label; manual selection required."))
     add("manufacturing_date", 10, 1.0 if has_mfg else 0.0,
         "Manufacturing date found with an MFG role." if has_mfg
         else "No manufacturing date identified.")

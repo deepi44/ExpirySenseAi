@@ -118,9 +118,12 @@ def register(payload: RegisterIn, request: Request, response: Response, db: DbDe
     db.commit()
     db.refresh(user)
 
+    sms_available = sms_service.sms_configured() or settings.sms_test_mode
+    message = ("Registered successfully. Please verify your phone number to enable SMS notifications."
+               if sms_available else "Registered successfully. In-app expiry alerts are ready to use.")
     return AuthResponse(
         user=UserOut.model_validate(user),
-        message="Registered successfully. Please verify your phone number to enable SMS notifications.",
+        message=message,
         csrf_token=csrf_token,
     )
 

@@ -53,13 +53,22 @@ def ensure_admin() -> None:
         db.close()
 
 
+_scheduler = None
+_scheduler_lock = None
+
+
 def start_scheduler() -> None:
-    """Start APScheduler with reminder + archive jobs. Honest state reporting."""
+    """Start one APScheduler instance per process. Honest state reporting."""
+    global _scheduler, _scheduler_lock
     from .services.reminder_service import run_archive_job, run_reminder_job, scheduler_state
+    from .services.scheduler_lock import SchedulerLock
 
     if not settings.scheduler_enabled:
         scheduler_state["enabled"] = False
         logger.info("Scheduler disabled by configuration.")
+        return
+    if _scheduler is not None and _scheduler.running:
+        logger.info("Scheduler already running in this process; not starting another.")
         return
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
@@ -68,6 +77,16 @@ def start_scheduler() -> None:
         scheduler_state["last_error"] = f"APScheduler unavailable: {exc}"
         logger.error("APScheduler unavailable: %s", exc)
         return
+
+    # Only one process (uvicorn worker) may run reminder/archive jobs.
+    lock = SchedulerLock(BASE_DIR / "scheduler.lock")
+    if not lock.acquire():
+        scheduler_state["enabled"] = False
+        scheduler_state["running"] = False
+        scheduler_state["last_error"] = "Another process owns the scheduler lock."
+        logger.info("Scheduler lock held by another process; not starting here.")
+        return
+    _scheduler_lock = lock
 
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(run_reminder_job, "interval",
@@ -78,10 +97,28 @@ def start_scheduler() -> None:
                       id="archive", replace_existing=True, max_instances=1,
                       coalesce=True)
     scheduler.start()
+    _scheduler = scheduler
     scheduler_state["enabled"] = True
     scheduler_state["running"] = bool(scheduler.running)
     logger.info("Scheduler started: reminders every %s min, archive daily 03:17 UTC.",
                 settings.scheduler_interval_minutes)
+
+
+def stop_scheduler() -> None:
+    global _scheduler, _scheduler_lock
+    from .services.reminder_service import scheduler_state
+
+    if _scheduler is not None:
+        try:
+            _scheduler.shutdown(wait=False)
+        except Exception:
+            logger.exception("Scheduler shutdown failed")
+        finally:
+            _scheduler = None
+    if _scheduler_lock is not None:
+        _scheduler_lock.release()
+        _scheduler_lock = None
+    scheduler_state["running"] = False
 
 
 @asynccontextmanager
@@ -95,7 +132,10 @@ async def lifespan(app: FastAPI):
     # model loading; readiness is reported honestly via /api/health.
     import threading
     threading.Thread(target=ocr_service.warm_up, daemon=True, name="ocr-warmup").start()
-    yield
+    try:
+        yield
+    finally:
+        stop_scheduler()
 
 
 docs_url = "/docs" if settings.docs_enabled else None

@@ -81,6 +81,35 @@ def ensure_schema_compatibility(bind=None) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE products ADD COLUMN batch_number VARCHAR(80) NOT NULL DEFAULT ''")
                 logger.info("Migrated products table: added batch_number column")
+        if "product_images" in tables:
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(product_images)")}
+            added = False
+            if "processed_name" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE product_images ADD COLUMN processed_name VARCHAR(80) NOT NULL DEFAULT ''")
+                added = True
+            if "processed_mime" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE product_images ADD COLUMN processed_mime VARCHAR(60) NOT NULL DEFAULT ''")
+                added = True
+            if "processed_size" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE product_images ADD COLUMN processed_size INTEGER NOT NULL DEFAULT 0")
+                added = True
+            if added:
+                logger.info("Migrated product_images table: added processed display columns")
+        if "scans" in tables:
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(scans)")}
+            if "category_needs_confirmation" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE scans ADD COLUMN category_needs_confirmation BOOLEAN NOT NULL DEFAULT 0")
+                logger.info("Migrated scans table: added category_needs_confirmation column")
+        if "user_settings" in tables:
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(user_settings)")}
+            if "timezone" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE user_settings ADD COLUMN timezone VARCHAR(64) NOT NULL DEFAULT 'UTC'")
+                logger.info("Migrated user_settings table: added timezone column")
 
 
 def init_db() -> None:

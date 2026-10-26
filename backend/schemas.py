@@ -9,9 +9,18 @@ from pydantic import (
 )
 
 Category = Literal[
-    "Food", "Medicine", "Cosmetic", "Cosmetics",
-    "Personal Care", "Baby Products", "Household", "Other",
+    "Medicine", "Food", "Cosmetics", "Other",
+    # Legacy values accepted so existing saved records keep validating. They are
+    # normalised to one of the four canonical categories on write.
+    "Cosmetic", "Personal Care", "Baby Products", "Household",
 ]
+
+
+def _canonical_category(value: str | None) -> str | None:
+    if value is None:
+        return None
+    from .services.category_classifier import normalize_category
+    return normalize_category(value)
 Status = Literal["SAFE", "EXPIRING_SOON", "EXPIRED", "VERIFICATION_REQUIRED"]
 
 
@@ -157,6 +166,11 @@ class ProductCreate(BaseModel):
             raise ValueError("Product name cannot be empty")
         return v
 
+    @field_validator("category", mode="after")
+    @classmethod
+    def _category(cls, v: str) -> str:
+        return _canonical_category(v) or "Other"
+
     @model_validator(mode="after")
     def _validate_dates(self) -> "ProductCreate":
         _check_date_pair(self.mfg_date, self.expiry_date)
@@ -179,6 +193,11 @@ class ProductUpdate(BaseModel):
     clear_mfg_date: bool = False
     clear_expiry_date: bool = False
 
+    @field_validator("category", mode="after")
+    @classmethod
+    def _category(cls, v: str | None) -> str | None:
+        return _canonical_category(v)
+
     @model_validator(mode="after")
     def _validate_dates(self) -> "ProductUpdate":
         if not self.clear_dates:
@@ -188,11 +207,19 @@ class ProductUpdate(BaseModel):
 
 class ImageOut(ORMModel):
     id: int
+    user_id: int = 0
     original_name: str
     width: int
     height: int
     role: str
     created_at: datetime
+
+    @computed_field
+    @property
+    def url(self) -> str:
+        """Signed, owner-scoped URL usable by plain <img> tags (no Bearer header)."""
+        from .services.media_token import make_image_token
+        return f"/api/scans/images/{self.id}?token={make_image_token(self.user_id, self.id)}"
 
 
 class ProductOut(ORMModel):
@@ -299,6 +326,9 @@ class AnalyzeOut(BaseModel):
     category: str = "Other"
     category_confidence: float = 0.0
     category_source: str = "default"
+    category_needs_confirmation: bool = False
+    category_scores: dict[str, float] = Field(default_factory=dict)
+    category_evidence: list[str] = Field(default_factory=list)
     product_name_confidence: float = 0.0
     batch_number: str = ""
     brand: str = ""
@@ -320,8 +350,22 @@ class AnalyzeOut(BaseModel):
     stages: list[StageOut]
     score_breakdown: list[dict[str, Any]]
     image_ids: list[int]
+    image_urls: list[str] = Field(default_factory=list)
     reference_date: date
     ocr_engine: str
+    analysis_ok: bool = True
+    error: str = ""
+
+
+class ScanJobOut(BaseModel):
+    id: int
+    status: str
+    stage: str
+    progress: int
+    scan_id: int | None = None
+    result: dict[str, Any] | None = None
+    error: str = ""
+    created_at: datetime
 
 
 class ConfirmScanIn(BaseModel):
@@ -336,6 +380,13 @@ class ConfirmScanIn(BaseModel):
     reminder_enabled: bool = True
     # True only when the user explicitly confirms an OCR date that was flagged ambiguous.
     date_confirmed: bool = False
+    # True when the user explicitly confirms a category the classifier flagged as ambiguous.
+    category_confirmed: bool = False
+
+    @field_validator("category", mode="after")
+    @classmethod
+    def _category(cls, v: str) -> str:
+        return _canonical_category(v) or "Other"
 
     @model_validator(mode="after")
     def _validate_dates(self) -> "ConfirmScanIn":
@@ -390,6 +441,11 @@ class ReportRequest(BaseModel):
     date_to: date | None = None
     category: Category | None = None
 
+    @field_validator("category", mode="after")
+    @classmethod
+    def _category(cls, v: str | None) -> str | None:
+        return _canonical_category(v)
+
 
 class ReportOut(BaseModel):
     generated_at: datetime
@@ -418,6 +474,7 @@ class SettingsOut(BaseModel):
     sms_expiry_alert: bool
     sms_warning_scans: bool
     default_category: str
+    timezone: str = "UTC"
     theme: str
     simple_mode: bool
     high_contrast: bool
@@ -437,12 +494,18 @@ class SettingsUpdate(BaseModel):
     sms_expiry_alert: bool | None = None
     sms_warning_scans: bool | None = None
     default_category: Category | None = None
+    timezone: str | None = Field(default=None, max_length=64)
     theme: Literal["light", "dark", "auto"] | None = None
     simple_mode: bool | None = None
     high_contrast: bool | None = None
     large_text: bool | None = None
     reduce_motion: bool | None = None
     archive_policy_days: Literal[0, 7, 15, 30] | None = None
+
+    @field_validator("default_category", mode="after")
+    @classmethod
+    def _category(cls, v: str | None) -> str | None:
+        return _canonical_category(v)
 
     @field_validator("reminder_days")
     @classmethod
@@ -454,6 +517,20 @@ class SettingsUpdate(BaseModel):
             if d not in allowed:
                 raise ValueError(f"Unsupported reminder offset {d}; allowed: {sorted(allowed, reverse=True)}")
         return sorted(set(v), reverse=True)
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_timezone(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        from .services.time_utils import is_valid_timezone
+
+        value = v.strip()
+        if not value:
+            return "UTC"
+        if not is_valid_timezone(value):
+            raise ValueError("Unknown timezone. Use an IANA name such as 'Asia/Kolkata'.")
+        return value
 
 
 class EmailTestOut(BaseModel):

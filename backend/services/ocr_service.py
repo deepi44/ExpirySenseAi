@@ -1,10 +1,13 @@
 """Stage 3 — real OCR with EasyOCR (lazy, cached singleton) + optional Tesseract fallback."""
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import shutil
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +19,28 @@ logger = logging.getLogger(__name__)
 
 # Tests may inject reader kwargs (e.g. {"gpu": False}) before first use.
 reader_args: dict[str, Any] | None = None
+
+# Bump when preprocessing/recognition behaviour changes so stale cached text is
+# never reused across incompatible versions.
+CACHE_VERSION = "1"
+CACHE_MAX_ENTRIES = 128
+
+# A line with a keyword or digits is treated as date evidence and stops the
+# extra preprocessing pass. Compiled once, not per request.
+date_pattern_re = re.compile(
+    r"(\b(exp|mfg|best|use|val|bb|lot|batch)\b|\d{1,4}[./\-]\d{1,4}|\b(19|20)\d{2}\b)",
+    re.IGNORECASE,
+)
+
+
+def _image_digest(image: np.ndarray) -> str:
+    """Stable content hash for one OCR input variant."""
+    contiguous = np.ascontiguousarray(image)
+    digest = hashlib.sha256()
+    digest.update(str(contiguous.shape).encode())
+    digest.update(str(contiguous.dtype).encode())
+    digest.update(contiguous.tobytes())
+    return digest.hexdigest()
 
 
 @dataclass
@@ -38,6 +63,12 @@ class OcrService:
         self._error: str | None = None
         self._init_seconds: float = 0.0
         self._tesseract_available: bool | None = None
+        # OCR is the dominant cost of a re-analysis. Cache recognized text per
+        # (engine, variant pixels) so retries and duplicate uploads are instant.
+        self._cache: OrderedDict[str, tuple[tuple[str, float, tuple], ...]] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._cache_hits = 0
+        self._cache_misses = 0
 
     # ---------- state ----------
     @property
@@ -77,7 +108,42 @@ class OcrService:
             "tesseract_fallback_available": self.tesseract_available(),
             "lang_list": settings.ocr_languages,
             "lazy": True,
+            "cache": self.cache_stats(),
         }
+
+    # ---------- result cache ----------
+    def cache_stats(self) -> dict:
+        with self._cache_lock:
+            total = self._cache_hits + self._cache_misses
+            return {
+                "entries": len(self._cache),
+                "hits": self._cache_hits,
+                "misses": self._cache_misses,
+                "hit_rate": round(self._cache_hits / total, 3) if total else 0.0,
+            }
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+
+    def _cache_get(self, key: str) -> tuple[tuple[str, float, tuple], ...] | None:
+        with self._cache_lock:
+            value = self._cache.get(key)
+            if value is None:
+                self._cache_misses += 1
+                return None
+            self._cache.move_to_end(key)
+            self._cache_hits += 1
+            return value
+
+    def _cache_put(self, key: str, value: tuple[tuple[str, float, tuple], ...]) -> None:
+        with self._cache_lock:
+            self._cache[key] = value
+            self._cache.move_to_end(key)
+            while len(self._cache) > CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
 
     # ---------- engine init ----------
     def _get_reader(self) -> Any:
@@ -127,6 +193,31 @@ class OcrService:
             return False
 
     # ---------- recognition ----------
+    def _recognize_variant(self, engine: str, img: np.ndarray) -> tuple[tuple[str, float, tuple], ...]:
+        """Run one OCR pass, returning raw entries in the variant's own coords."""
+        entries: list[tuple[str, float, tuple]] = []
+        if engine == "easyocr":
+            raw = self._reader.readtext(img, detail=1, paragraph=False)
+            for bbox, text, conf in raw:
+                text = (text or "").strip()
+                if not text:
+                    continue
+                pts = tuple((float(p[0]), float(p[1])) for p in bbox)
+                entries.append((text, float(conf), pts))
+        else:
+            import pytesseract
+
+            data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+            for i, word in enumerate(data["text"]):
+                word = (word or "").strip()
+                conf = float(data["conf"][i])
+                if not word or conf < 0:
+                    continue
+                x, y, w, h = (data["left"][i], data["top"][i], data["width"][i], data["height"][i])
+                pts = ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+                entries.append((word, conf / 100.0, pts))
+        return tuple(entries)
+
     def run(
         self,
         variants_per_image: list[dict[str, np.ndarray]],
@@ -155,9 +246,6 @@ class OcrService:
                     + (" Install models or enable Tesseract fallback." )
                 ) from exc
 
-        import re
-        date_pattern_re = re.compile(r"(\b(exp|mfg|best|use|val|bb|lot|batch)\b|\d{1,4}[./\-]\d{1,4}|\b(19|20)\d{2}\b)", re.IGNORECASE)
-
         for idx, (variants, (sx, sy)) in enumerate(zip(variants_per_image, scales_per_image)):
             # Prioritize the most discriminative variant: clahe -> original -> specialized
             ordered_keys = sorted(variants.keys(), key=lambda k: (0 if k == "clahe" else (1 if k == "original" else 2)))
@@ -169,41 +257,31 @@ class OcrService:
                     break
                 img = variants[variant_name]
                 passes_run += 1
+                key = f"{CACHE_VERSION}|{engine}|{_image_digest(img)}"
                 try:
-                    if engine == "easyocr":
-                        raw = self._reader.readtext(img, detail=1, paragraph=False)
-                        for bbox, text, conf in raw:
-                            text = (text or "").strip()
-                            if not text:
-                                continue
-                            if date_pattern_re.search(text) or any(c.isdigit() for c in text):
-                                has_date_evidence = True
-                            pts = [[float(p[0]) * sx, float(p[1]) * sy] for p in bbox]
-                            results.append(
-                                OcrLine(text=text, confidence=float(conf), variant=variant_name,
-                                        image_index=idx, bbox=pts)
-                            )
+                    cached = self._cache_get(key)
+                    if cached is None:
+                        entries = self._recognize_variant(engine, img)
+                        self._cache_put(key, entries)
                     else:
-                        import pytesseract
-
-                        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
-                        for i, word in enumerate(data["text"]):
-                            word = (word or "").strip()
-                            conf = float(data["conf"][i])
-                            if not word or conf < 0:
-                                continue
-                            if date_pattern_re.search(word) or any(c.isdigit() for c in word):
-                                has_date_evidence = True
-                            x, y, w, h = (data["left"][i], data["top"][i], data["width"][i], data["height"][i])
-                            pts = [[x * sx, y * sy], [(x + w) * sx, y * sy],
-                                   [(x + w) * sx, (y + h) * sy], [x * sx, (y + h) * sy]]
-                            results.append(
-                                OcrLine(text=word, confidence=conf / 100.0, variant=variant_name,
-                                        image_index=idx, bbox=pts)
-                            )
+                        entries = cached
                 except Exception as exc:
                     logger.warning("OCR failed on image %s variant %s: %s", idx, variant_name, exc)
                     errors.append(f"image{idx}/{variant_name}: {exc}")
+                    continue
+
+                for text, conf, pts in entries:
+                    if has_date_evidence is False and (
+                        date_pattern_re.search(text) or any(c.isdigit() for c in text)
+                    ):
+                        has_date_evidence = True
+                    results.append(
+                        OcrLine(
+                            text=text, confidence=conf, variant=variant_name,
+                            image_index=idx,
+                            bbox=[[px * sx, py * sy] for px, py in pts],
+                        )
+                    )
 
         if not results and errors:
             raise RuntimeError("OCR produced no results. " + "; ".join(errors[:3]))

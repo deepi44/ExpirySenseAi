@@ -244,3 +244,147 @@ def test_theme_preference_persists():
     assert r.status_code == 200
     assert r.json()["theme"] == "dark"
     assert client.get("/api/settings").json()["theme"] == "dark"
+
+def test_async_scan_job_persists_result_and_marks_images(monkeypatch):
+    import io
+
+    from PIL import Image
+    from backend.routers import scans as scans_router
+    from backend.services.evidence_fusion import AnalysisResult
+
+    _email, headers = _register()
+
+    expiry = date.today() + timedelta(days=45)
+
+    def fake_analyze(paths, reference_date, soon_days=30, load_fn=None,
+                     default_category="Other", images=None, image_meta=None,
+                     progress_cb=None):
+        if progress_cb:
+            progress_cb(30, "Reading label text (OCR)")
+            progress_cb(65, "Text recognized")
+        return AnalysisResult(
+            status="SAFE", trust_score=82, mfg_date=None, expiry_date=expiry,
+            expiry_precision="day", date_role="expiry", derived_explanation="",
+            ambiguous=False, explanation="Test analysis", qualities=[], ocr_lines=[],
+            candidates=[], stages=[], score_breakdown=[], reference_date=reference_date,
+            ocr_engine="test", product_name="Test Milk", category="Food",
+            category_confidence=0.9, category_source="ocr_keyword",
+            category_needs_confirmation=False,
+        )
+
+    monkeypatch.setattr(scans_router, "analyze_images", fake_analyze)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (240, 245, 242)).save(buf, format="PNG")
+    buf.seek(0)
+
+    created = client.post(
+        "/api/scans/jobs",
+        files={"files": ("label.png", buf.getvalue(), "image/png")},
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    job_id = created.json()["job_id"]
+    assert created.json()["status"] == "queued"
+
+    status = client.get(f"/api/scans/jobs/{job_id}")
+    assert status.status_code == 200, status.text
+    body = status.json()
+    assert body["status"] == "done", body
+    assert body["progress"] == 100
+    result = body["result"]
+    assert result["product_name"] == "Test Milk"
+    assert result["scan_id"] == body["scan_id"]
+    assert result["image_ids"]
+
+    history = client.get("/api/scans/history")
+    assert history.status_code == 200
+    assert any(row["id"] == body["scan_id"] for row in history.json()["items"])
+
+def test_categories_are_canonical_end_to_end():
+    email, headers = _register()
+    expiry = (date.today() + timedelta(days=15)).isoformat()
+    cases = [
+        ("Canonical Cream", "Cosmetic", "Cosmetics"),
+        ("Canonical Toner", "Personal Care", "Cosmetics"),
+        ("Canonical Milk", "Food", "Food"),
+        ("Canonical Tablet", "Medicine", "Medicine"),
+        ("Canonical Detergent", "Household", "Other"),
+    ]
+    for name, sent, expected in cases:
+        r = client.post("/api/products", json={
+            "name": name, "category": sent, "expiry_date": expiry,
+        }, headers=headers)
+        assert r.status_code == 201, r.text
+        assert r.json()["category"] == expected, (name, r.json())
+
+    # Simulate a record saved before the canonical taxonomy existed.
+    db = SessionLocal()
+    user = db.execute(select(User).where(User.email == email)).scalar_one()
+    legacy = Product(
+        user_id=user.id, name="Pre Migration Cream", category="Cosmetic",
+        expiry_date=date.today() + timedelta(days=15),
+    )
+    db.add(legacy)
+    db.commit()
+    legacy_id = legacy.id
+    db.close()
+
+    db = SessionLocal()
+    assert db.get(Product, legacy_id).category == "Cosmetic", "stored rows are not rewritten"
+    db.close()
+
+    filtered = client.get("/api/products?category=Cosmetics", headers=headers)
+    assert filtered.status_code == 200, filtered.text
+    names = {p["name"] for p in filtered.json()["items"]}
+    assert {"Canonical Cream", "Canonical Toner", "Pre Migration Cream"} <= names
+    assert "Canonical Milk" not in names
+
+    dash = client.get("/api/products/stats/dashboard", headers=headers)
+    assert dash.status_code == 200, dash.text
+    counts = {row["category"]: row["count"] for row in dash.json()["category_breakdown"]}
+    assert counts == {"Medicine": 1, "Food": 1, "Cosmetics": 3, "Other": 1}
+    assert "Cosmetic" not in counts
+
+    report = client.get("/api/reports?category=Cosmetics", headers=headers)
+    assert report.status_code == 200, report.text
+    body = report.json()
+    assert body["totals"]["products"] == 3
+    assert body["category_distribution"] == [{"category": "Cosmetics", "count": 3}]
+
+
+def test_user_category_correction_persists_and_updates_counts():
+    _email, headers = _register()
+    created = client.post("/api/products", json={
+        "name": "Correct Me Cream", "category": "Cosmetics",
+        "expiry_date": (date.today() + timedelta(days=8)).isoformat(),
+    }, headers=headers)
+    assert created.status_code == 201, created.text
+    pid = created.json()["id"]
+
+    corrected = client.patch(f"/api/products/{pid}", json={"category": "Household"},
+                             headers=headers)
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["category"] == "Other"
+    assert client.get(f"/api/products/{pid}", headers=headers).json()["category"] == "Other"
+
+    counts = {
+        row["category"]: row["count"]
+        for row in client.get("/api/products/stats/dashboard", headers=headers).json()["category_breakdown"]
+    }
+    assert counts["Other"] == 1 and counts["Cosmetics"] == 0
+
+    again = client.patch(f"/api/products/{pid}", json={"category": "Medicine"},
+                         headers=headers)
+    assert again.status_code == 200 and again.json()["category"] == "Medicine"
+
+
+def test_unreadable_labels_are_never_defaulted_to_food():
+    fields = extract_product_fields([OcrLine("Acme Widget", 0.9, "original", 0)])
+    assert fields.category == "Other"
+    assert fields.category_source == "default"
+    assert fields.category_needs_confirmation is True
+
+    empty = extract_product_fields([])
+    assert empty.category == "Other"
+    assert empty.category_needs_confirmation is True

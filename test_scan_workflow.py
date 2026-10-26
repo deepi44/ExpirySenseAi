@@ -261,11 +261,17 @@ def test_expiry_date_change_recalculates_reminders():
 
     db = SessionLocal()
     try:
-        assert db.execute(select(ReminderDelivery).where(
-            ReminderDelivery.product_id == pid)).scalars().all() == []
-        assert db.execute(select(Notification).where(
+        # Immediate reminder generation runs after the update: the stale 1-day
+        # delivery is replaced by a delivery for the corrected 30-day date.
+        rows = db.execute(select(ReminderDelivery).where(
+            ReminderDelivery.product_id == pid)).scalars().all()
+        assert [d.offset_days for d in rows] == [30]
+        assert all(d.expiry_date.isoformat() == far for d in rows)
+        notifs = db.execute(select(Notification).where(
             Notification.product_id == pid,
-            Notification.kind == "reminder")).scalars().all() == []
+            Notification.kind == "reminder")).scalars().all()
+        assert len(notifs) == 1
+        assert far in notifs[0].dedupe_key
     finally:
         db.close()
 

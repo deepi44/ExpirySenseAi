@@ -13,6 +13,7 @@ from ..database import db_session
 from ..models import Notification, Product, ReminderDelivery, SmsDelivery, User, UserSettings
 from .email_service import email_configured, send_reminder_email
 from .expiry_detection import compute_product_status
+from .time_utils import local_today
 from . import sms_service
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,8 @@ def _reminder_offsets(user: UserSettings | None) -> list[int]:
     return sorted(set(base + [0]), reverse=True)
 
 
-def process_reminders(db: Session, today: date | None = None) -> dict:
+def process_reminders(db: Session, today: date | None = None,
+                      user_id: int | None = None) -> dict:
     """Create in-app reminders for products approaching expiry.
 
     Duplicate prevention is DB-level: reminder_deliveries has a unique constraint on
@@ -54,17 +56,25 @@ def process_reminders(db: Session, today: date | None = None) -> dict:
     When a product's expiry date CHANGES, the (offset, expiry_date) tuple changes, so the
     reminder is re-earned instead of being suppressed forever.
     """
-    today = today or datetime.now(timezone.utc).date()
+    explicit_today = today is not None
+    fallback_today = today or datetime.now(timezone.utc).date()
     created = skipped = failed = 0
 
-    products = db.execute(
-        select(Product).where(Product.archived.is_(False),
-                              Product.reminder_enabled.is_(True),
-                              Product.expiry_date.is_not(None))
-    ).scalars().all()
+    stmt = select(Product).where(
+        Product.archived.is_(False),
+        Product.reminder_enabled.is_(True),
+        Product.expiry_date.is_not(None),
+    )
+    if user_id is not None:
+        stmt = stmt.where(Product.user_id == user_id)
+    products = db.execute(stmt).scalars().all()
 
     for product in products:
         settings_row = db.get(UserSettings, product.user_id)
+        # A reminder is due on the user's local calendar day, not the UTC date.
+        run_today = fallback_today if explicit_today else local_today(
+            getattr(settings_row, "timezone", None) if settings_row else None
+        )
         offsets = _reminder_offsets(settings_row)
         inapp_enabled = True if settings_row is None else settings_row.inapp_notifications
         email_enabled = bool(settings_row and settings_row.email_reminders_enabled)
@@ -75,9 +85,9 @@ def process_reminders(db: Session, today: date | None = None) -> dict:
         soon_days = settings_row.expiry_soon_days if settings_row else 30
         # Missing/ambiguous/low-confidence dates stay VERIFICATION_REQUIRED and
         # must never produce an expiry alert until the user confirms a date.
-        if compute_product_status(product, today, soon_days) == "VERIFICATION_REQUIRED":
+        if compute_product_status(product, run_today, soon_days) == "VERIFICATION_REQUIRED":
             continue
-        days_left = (product.expiry_date - today).days
+        days_left = (product.expiry_date - run_today).days
 
         if days_left < 0:
             # Already expired: emit one overdue alert per product/expiry date.
@@ -128,7 +138,9 @@ def process_reminders(db: Session, today: date | None = None) -> dict:
             channels = ["inapp"]
             if email_enabled and email_configured():
                 channels.append("email")
-            if sms_enabled and (sms_service.sms_configured() or settings.sms_test_mode):
+            # Test mode is for OTP development only. Reminder rows must never
+            # report an SMS as sent when no provider accepted it.
+            if sms_enabled and sms_service.sms_configured():
                 channels.append("sms")
 
             for channel in channels:
@@ -249,7 +261,7 @@ def process_reminders(db: Session, today: date | None = None) -> dict:
 
     scheduler_state["created_notifications"] += created
     scheduler_state["skipped_duplicates"] += skipped
-    return {"created": created, "skipped": skipped, "failed": failed, "today": today.isoformat()}
+    return {"created": created, "skipped": skipped, "failed": failed, "today": fallback_today.isoformat()}
 
 
 def run_reminder_job() -> None:
