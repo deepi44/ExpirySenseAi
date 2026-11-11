@@ -12,9 +12,11 @@ import logging
 import secrets
 import smtplib
 import socket
+import ssl
 import string
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
 from typing import TYPE_CHECKING
 
 from ..config import settings
@@ -62,13 +64,33 @@ def email_status() -> dict:
         missing.append("SMTP_HOST")
     if not from_address():
         missing.append("SMTP_FROM_EMAIL (or SMTP_USERNAME / NOTIFICATION_EMAIL)")
+    host_lower = (settings.smtp_host or "").lower()
     if not is_local_smtp(settings.smtp_host or ""):
         if not settings.smtp_username:
-            missing.append("SMTP_USERNAME (your sender email address)")
+            missing.append("SMTP_USERNAME (your sender email or provider login)")
         if not settings.smtp_password:
-            missing.append("SMTP_PASSWORD (required for smtp.gmail.com - use a 16-character Google App Password)")
+            if "gmail" in host_lower:
+                missing.append("SMTP_PASSWORD (required for smtp.gmail.com - use a 16-character Google App Password)")
+            elif "brevo" in host_lower:
+                missing.append("SMTP_PASSWORD (required for Brevo - use your xsmtpsib-... SMTP key)")
+            elif "resend" in host_lower:
+                missing.append("SMTP_PASSWORD (required for Resend - use your re_... API key)")
+            else:
+                missing.append("SMTP_PASSWORD (required for remote SMTP provider)")
 
     configured = email_configured()
+    if "brevo" in host_lower:
+        hint = "Brevo SMTP: Use smtp-relay.brevo.com (port 587), your Brevo login, and your xsmtpsib-... SMTP key. Deactivate IP blocking in Brevo security settings."
+    elif "resend" in host_lower:
+        hint = "Resend SMTP: Use smtp.resend.com (port 465 or 587), username 'resend', and your re_... API key."
+    elif "gmail" in host_lower:
+        hint = "Gmail SMTP: Use smtp.gmail.com (port 587) with a 16-character App Password from https://myaccount.google.com/apppasswords."
+    else:
+        hint = (
+            "Real email delivery requires SMTP_ENABLED=true, SMTP_HOST, SMTP_PORT, "
+            "SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM_EMAIL set in .env."
+        )
+
     return {
         "configured": configured,
         "status": "configured" if configured else "not_configured",
@@ -81,11 +103,7 @@ def email_status() -> dict:
         "password_set": bool(settings.smtp_password),
         "test_mode": False,
         "missing": missing,
-        "hint": (
-            "Real email delivery requires SMTP_ENABLED=true, SMTP_HOST, SMTP_PORT, "
-            "SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM_EMAIL set in .env. "
-            "For Gmail, generate an App Password at https://myaccount.google.com/apppasswords."
-        ),
+        "hint": hint,
     }
 
 
@@ -94,48 +112,66 @@ def _send(to: str, subject: str, body: str) -> tuple[bool, str]:
     if not email_configured():
         st = email_status()
         return False, "SMTP email provider is not fully configured. Missing: " + ", ".join(st["missing"])
-    if not to or "@" not in to:
+    to_clean = (to or "").strip().lower().replace("\r", "").replace("\n", "")
+    if not to_clean or "@" not in to_clean:
         return False, "A valid recipient email address is required."
 
+    # Prevent header injection
+    clean_subject = (subject or "").replace("\r", " ").replace("\n", " ").strip()
+    from_addr = from_address().replace("\r", "").replace("\n", "").strip()
+    sender_header = formataddr((getattr(settings, "app_name", "ExpirySense AI") or "ExpirySense AI", from_addr))
+
     msg = EmailMessage()
-    msg["From"] = from_address()
-    msg["To"] = to
-    msg["Subject"] = subject
+    msg["From"] = sender_header
+    msg["To"] = to_clean
+    msg["Subject"] = clean_subject
+    msg["Date"] = formatdate(localtime=True)
+    host_domain = (settings.smtp_host or "expirysense.ai").split(":")[0].strip()
+    msg["Message-ID"] = make_msgid(domain=host_domain if "." in host_domain else "expirysense.ai")
     msg.set_content(body)
 
     use_ssl = settings.smtp_port == 465
     try:
         if use_ssl:
-            with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+            ssl_ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=15, context=ssl_ctx) as server:
                 if settings.smtp_username and settings.smtp_password:
                     server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(msg)
         else:
             with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
-                if settings.smtp_use_tls:
-                    server.starttls()
+                if settings.smtp_use_tls and server.has_extn("starttls"):
+                    ssl_ctx = ssl.create_default_context()
+                    server.starttls(context=ssl_ctx)
                 if settings.smtp_username and settings.smtp_password:
                     server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(msg)
-        logger.info("Email sent to %s (subject=%s)", to, subject)
+        logger.info("Email sent to %s (subject=%s)", to_clean, clean_subject)
         return True, "Email sent successfully via SMTP server."
     except smtplib.SMTPAuthenticationError as exc:
         code = getattr(exc, "smtp_code", "unknown")
         logger.warning("SMTP authentication failed (code=%s) for host %s",
                        code, settings.smtp_host)
+        host_lower = (settings.smtp_host or "").lower()
         if code == 525 or "unauthorized ip" in str(exc).lower():
             return False, (
                 "Brevo blocked this connection because your IP address is not authorized (Error 525). "
-                "In Brevo: Go to Settings > Security > Authorized IPs to add your IP (or Deactivate IP blocking)."
+                "In Brevo: Go to Settings > Security > Authorized IPs to add your IP (or click Deactivate for SMTP keys)."
             )
-        return False, ("SMTP authentication failed: check SMTP_USERNAME / SMTP_PASSWORD in .env. "
-                       "For Gmail, use a 16-character App Password.")
+        if "gmail" in host_lower:
+            return False, "SMTP authentication failed: check SMTP_USERNAME / SMTP_PASSWORD in .env. For Gmail, use a 16-character App Password."
+        if "brevo" in host_lower:
+            return False, "SMTP authentication failed for Brevo: check SMTP_USERNAME (check Login in Brevo SMTP settings) and SMTP_PASSWORD (SMTP key)."
+        return False, f"SMTP authentication failed for {settings.smtp_host}: check SMTP_USERNAME and SMTP_PASSWORD in .env."
     except smtplib.SMTPRecipientsRefused as exc:
         logger.warning("SMTP recipient refused: %s", exc)
-        return False, f"Recipient email address refused by SMTP server: {exc}"
+        return False, f"Recipient email address ({to_clean}) was refused by SMTP server: {exc}"
     except smtplib.SMTPSenderRefused as exc:
         logger.warning("SMTP sender refused: %s", exc)
-        return False, f"Sender email address refused by SMTP server: {exc}"
+        return False, f"Sender email address ({from_addr}) was refused by SMTP server: {exc}"
+    except smtplib.SMTPDataError as exc:
+        logger.warning("SMTP data rejected: %s", exc)
+        return False, f"SMTP server rejected email data: {exc}"
     except smtplib.SMTPException as exc:
         logger.warning("SMTP error for host %s: %s", settings.smtp_host, type(exc).__name__)
         return False, f"SMTP server error: {type(exc).__name__}: {exc}"
@@ -312,7 +348,7 @@ def send_reminder_email(
         f"----------------------------------------------------------------------\n"
         f"This alert was automatically sent to your registered account ({to}) based on\n"
         f"your notification preferences.\n\n"
-        f"Manage alerts & inventory: http://127.0.0.1:8000/#/products\n\n"
+        f"Manage alerts & inventory: {settings.frontend_origin}/index.html#/products\n\n"
         f"— ExpirySense AI Automated Expiry Monitoring System"
     )
 
