@@ -82,7 +82,7 @@
    case 413: return msg || "Upload too large (HTTP 413).";
    case 415: return msg || "Unsupported file type (HTTP 415).";
    case 422: return msg || "Validation failed. Please check your inputs (HTTP 422).";
-   case 429: return "Too many requests. Please slow down (HTTP 429).";
+   case 429: return msg || "Too many requests. Please slow down (HTTP 429).";
    case 500: return msg || "Internal server error. Check backend logs (HTTP 500).";
    case 503: return msg || "Backend service unavailable (HTTP 503).";
    default: return msg || ("Request failed (HTTP " + status + ").");
@@ -153,7 +153,7 @@
      );
     }
     throw new ApiError(
-     "Network error: could not reach backend at " + targetUrl + ". Please ensure FastAPI is running and the API URL is configured correctly.",
+     "Could not connect to server at " + targetUrl + ". Please try again in a moment.",
      0,
      null
     );
@@ -172,6 +172,9 @@
    }
 
    if (!res.ok) {
+    if (res.status === 403 && data && typeof data.detail === "string" && data.detail.indexOf("CSRF") >= 0) {
+     activeCsrfToken = "";
+    }
     const err = new ApiError(humanizeStatus(res.status, data), res.status, data);
     if (res.status === 401 && !path.includes("/auth/login") && !path.includes("/auth/register")) {
      err.sessionExpired = true;
@@ -302,15 +305,31 @@
   download: download,
   /** Image URL for <img src>. Accepts an id or a server-issued signed path. */
   imageUrl: (image) => {
-   if (typeof image === "string" && image.indexOf("/api/") === 0) return url(image);
+   if (!image) return "";
+   if (typeof image === "string") {
+    if (image.startsWith("http://") || image.startsWith("https://") || image.startsWith("data:") || image.startsWith("blob:")) {
+     return image;
+    }
+    if (image.indexOf("/api/") === 0) return url(image);
+   }
    return url("/api/scans/images/" + image);
   },
   /** Fetch an image as object URL (for canvas/evidence overlays). */
   async blobUrl(image) {
-   const target = (typeof image === "string" && image.indexOf("/api/") === 0)
-    ? image
-    : "/api/scans/images/" + image;
-   const res = await fetch(url(target), { credentials: "include" });
+   if (!image) return "";
+   if (typeof image === "string" && (image.startsWith("blob:") || image.startsWith("data:"))) {
+    return image;
+   }
+   let targetUrl;
+   if (typeof image === "string" && (image.startsWith("http://") || image.startsWith("https://"))) {
+    targetUrl = image;
+   } else {
+    const target = (typeof image === "string" && image.indexOf("/api/") === 0)
+     ? image
+     : "/api/scans/images/" + image;
+    targetUrl = url(target);
+   }
+   const res = await fetch(targetUrl, { credentials: "include" });
    if (!res.ok) throw new ApiError("Could not load image", res.status, null);
    const blob = await res.blob();
    return URL.createObjectURL(blob);

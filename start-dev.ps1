@@ -13,7 +13,7 @@ $FRONTEND_PORT = 5500
 $BACKEND_URL = "http://127.0.0.1:$BACKEND_PORT"
 $HEALTH_URL = "$BACKEND_URL/api/health"
 $VENV_PY = "$scriptDir\.venv\Scripts\python.exe"
-$UVICORN_CMD = "uvicorn backend.main:app --host 127.0.0.1 --port $BACKEND_PORT"
+$UVICORN_ARGS = @("-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", "$BACKEND_PORT")
 $MAX_WAIT_SECONDS = 60
 
 Write-Host "================================================" -ForegroundColor Cyan
@@ -50,10 +50,11 @@ Write-Host "  Port $BACKEND_PORT is available." -ForegroundColor Green
 # ---- Start backend ----
 Write-Host "`n[3/6] Starting FastAPI backend on $BACKEND_URL…" -ForegroundColor Yellow
 
-$backendLog = "$scriptDir\logs\backend-dev.log"
+$backendOutLog = "$scriptDir\logs\backend-dev-out.log"
+$backendErrLog = "$scriptDir\logs\backend-dev-err.log"
 $null = New-Item -ItemType Directory -Force -Path "$scriptDir\logs" | Out-Null
 
-$backendProcess = Start-Process -FilePath $VENV_PY -ArgumentList "-m", $UVICORN_CMD -WorkingDirectory $scriptDir -RedirectStandardOutput $backendLog -RedirectStandardError $backendLog -PassThru
+$backendProcess = Start-Process -FilePath $VENV_PY -ArgumentList $UVICORN_ARGS -WorkingDirectory $scriptDir -RedirectStandardOutput $backendOutLog -RedirectStandardError $backendErrLog -PassThru
 
 Write-Host "  Backend process started (PID $($backendProcess.Id)). Logging to $backendLog" -ForegroundColor Green
 
@@ -74,7 +75,7 @@ $startTime = Get-Date
 $backendReady = $false
 while ((Get-Date) - $startTime -lt (New-TimeSpan -Seconds $MAX_WAIT_SECONDS)) {
     if ($backendProcess.HasExited) {
-        $log = Get-Content -LiteralPath $backendLog -Tail 20 -ErrorAction SilentlyContinue -OutVariable logLines
+        $log = Get-Content -LiteralPath $backendErrLog -Tail 20 -ErrorAction SilentlyContinue -OutVariable logLines
         Write-Error "Backend process exited unexpectedly. Last log lines:`n$logLines"
         exit 1
     }
@@ -92,7 +93,7 @@ while ((Get-Date) - $startTime -lt (New-TimeSpan -Seconds $MAX_WAIT_SECONDS)) {
 }
 
 if (-not $backendReady) {
-    $log = Get-Content -LiteralPath $backendLog -Tail 30 -ErrorAction SilentlyContinue
+    $log = Get-Content -LiteralPath $backendErrLog -Tail 30 -ErrorAction SilentlyContinue
     Write-Error "Backend did not become healthy within $MAX_WAIT_SECONDS seconds. Last log lines:`n$log"
     exit 1
 }
@@ -106,9 +107,11 @@ $frontendPortUsed = (Get-NetTCPConnection -LocalPort $FRONTEND_PORT -ErrorAction
 if ($frontendPortUsed) {
     Write-Warning "Port $FRONTEND_PORT is already in use; frontend may already be running."
 } else {
-    $frontendLog = "$scriptDir\logs\frontend-dev.log"
-    $frontendProcess = Start-Process -FilePath $VENV_PY -ArgumentList "-m", "http.server", "$FRONTEND_PORT", "--directory", "$scriptDir\frontend" -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendLog -PassThru
-    Write-Host "  Frontend server started (PID $($frontendProcess.Id)). Logging to $frontendLog" -ForegroundColor Green
+    $frontendOutLog = "$scriptDir\logs\frontend-dev-out.log"
+    $frontendErrLog = "$scriptDir\logs\frontend-dev-err.log"
+    $frontendArgs = @("-m", "http.server", "$FRONTEND_PORT", "--directory", "$scriptDir\frontend")
+    $frontendProcess = Start-Process -FilePath $VENV_PY -ArgumentList $frontendArgs -WorkingDirectory $scriptDir -RedirectStandardOutput $frontendOutLog -RedirectStandardError $frontendErrLog -PassThru
+    Write-Host "  Frontend server started (PID $($frontendProcess.Id)). Logging to $frontendOutLog" -ForegroundColor Green
 
     function CleanupFrontend {
         if ($frontendProcess -and $frontendProcess.Handle -and -not $frontendProcess.HasExited) {
@@ -140,7 +143,7 @@ Write-Host "Press Ctrl+C to stop both servers." -ForegroundColor Gray
 while ($true) {
     Start-Sleep -Seconds 5
     if ($backendProcess -and $backendProcess.HasExited) {
-        Write-Error "Backend process has exited. Check $backendLog for details."
+        Write-Error "Backend process has exited. Check $backendErrLog for details."
         exit 1
     }
 }

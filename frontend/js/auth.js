@@ -26,6 +26,7 @@
  let activeAccessToken = "";
  let supabaseInitialized = false;
  let supabaseInitError = "";
+ let initialAuthCardHtml = "";
 
  /** Returns the current in-memory Supabase access token. Called by api.js. */
  function getAccessToken() {
@@ -179,6 +180,141 @@
 
  function validEmail(v) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(v || "").trim());
+ }
+
+ 
+ function showEmailVerificationPanel(container, email) {
+  if (!container) container = document.querySelector(".auth-card");
+  if (!container) return;
+
+  const escEmail = String(email || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  container.innerHTML =
+    '<div class="brand" style="margin-bottom: 1.25rem;">' +
+      '<img src="assets/logo-wordmark.svg" class="logo-wordmark logo-wordmark-lg" width="230" height="47" alt="ExpirySense AI">' +
+      '<h2 style="margin: 0.75rem 0 0.25rem; font-size: 1.35rem; font-weight: 700; color: var(--text);">Email Verification</h2>' +
+      '<p class="muted small" style="margin: 0; line-height: 1.5;">' +
+        'A 6-digit verification code was sent to<br><strong style="color: var(--text); font-weight: 600;">' + escEmail + '</strong>' +
+      '</p>' +
+    '</div>' +
+    '<form id="verify-otp-form" class="stack" novalidate style="gap: 1rem;">' +
+      '<div>' +
+        '<label for="verify-otp-code" style="font-weight: 600; display: block; margin-bottom: 0.35rem;">Enter 6-Digit Verification Code</label>' +
+        '<input id="verify-otp-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required ' +
+               'placeholder="123456" style="letter-spacing: 6px; font-size: 1.35rem; font-weight: 700; text-align: center; height: 3.25rem;">' +
+      '</div>' +
+      '<p id="verify-otp-err" class="form-error" role="alert" hidden></p>' +
+      '<p id="verify-otp-msg" class="form-success muted small center" style="color: var(--success, #10b981);" role="alert" hidden></p>' +
+      '<button type="submit" class="btn primary block" id="verify-otp-submit" style="font-size: 1rem; padding: 0.75rem;">Verify &amp; Sign In</button>' +
+      '<div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">' +
+        '<button type="button" class="btn block" id="verify-otp-resend" style="flex: 1;">Resend Code</button>' +
+        '<button type="button" class="btn block" id="verify-back-btn" style="flex: 1;">← Sign In</button>' +
+      '</div>' +
+    '</form>' +
+    '<p class="muted tiny center" style="margin-top: 1.25rem;">Verification codes expire after 10 minutes. Check your spam folder if not received.</p>';
+
+  const form = container.querySelector("#verify-otp-form");
+  const codeInput = container.querySelector("#verify-otp-code");
+  const submitBtn = container.querySelector("#verify-otp-submit");
+  const resendBtn = container.querySelector("#verify-otp-resend");
+  const backBtn = container.querySelector("#verify-back-btn");
+  const errMsg = container.querySelector("#verify-otp-err");
+  const successMsg = container.querySelector("#verify-otp-msg");
+
+  if (codeInput) {
+    codeInput.focus();
+    codeInput.addEventListener("input", () => {
+      codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6);
+    });
+  }
+
+  let resendTimer = null;
+  function startResendCooldown(seconds) {
+    if (resendTimer) clearInterval(resendTimer);
+    let rem = seconds || 60;
+    resendBtn.disabled = true;
+    resendBtn.textContent = "Resend in " + rem + "s";
+    resendTimer = setInterval(() => {
+      rem -= 1;
+      if (rem <= 0) {
+        clearInterval(resendTimer);
+        resendTimer = null;
+        resendBtn.disabled = false;
+        resendBtn.textContent = "Resend Code";
+      } else {
+        resendBtn.textContent = "Resend in " + rem + "s";
+      }
+    }, 1000);
+  }
+
+  startResendCooldown(60);
+
+  backBtn.addEventListener("click", () => {
+    if (resendTimer) clearInterval(resendTimer);
+    bindAuthForms._rebind(container);
+  });
+
+  resendBtn.addEventListener("click", async () => {
+    errMsg.hidden = true;
+    successMsg.hidden = true;
+    resendBtn.disabled = true;
+    resendBtn.textContent = "Sending…";
+
+    try {
+      const res = await window.Api.post("/api/auth/email/resend-otp", { email });
+      successMsg.textContent = "✓ " + (res.message || "Verification code sent to your email.");
+      successMsg.hidden = false;
+      startResendCooldown(res.cooldown_seconds || 60);
+      if (codeInput) {
+        codeInput.value = "";
+        codeInput.focus();
+      }
+    } catch (err) {
+      errMsg.textContent = err.message || "Failed to resend verification code.";
+      errMsg.hidden = false;
+      resendBtn.disabled = false;
+      resendBtn.textContent = "Resend Code";
+    }
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    errMsg.hidden = true;
+    successMsg.hidden = true;
+    const otp = (codeInput ? codeInput.value : "").trim();
+    if (!otp || otp.length < 4) {
+      errMsg.textContent = "Please enter the 6-digit verification code.";
+      errMsg.hidden = false;
+      return;
+    }
+
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Verifying…";
+
+    try {
+      const res = await window.Api.post("/api/auth/email/verify-otp", {
+        email: email,
+        otp: otp,
+      });
+
+      if (res && res.user) {
+        if (resendTimer) clearInterval(resendTimer);
+        currentUser = res.user;
+        activeAccessToken = "";
+        window.App.toast("✓ Email verified successfully! Welcome.", "success");
+        window.App.showApp();
+        window.App.navigate("dashboard");
+        return;
+      }
+    } catch (err) {
+      errMsg.textContent = err.message || "Verification failed. Please check the code and try again.";
+      errMsg.hidden = false;
+      if (codeInput) codeInput.select();
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Verify & Sign In";
+    }
+  });
  }
 
  function showResetPanel(container) {
@@ -362,9 +498,14 @@
  }
 
  bindAuthForms._rebind = function (container) {
-  // Restore original auth card HTML (in case we replaced it with reset panel)
   const existing = document.querySelector(".auth-card");
   if (existing && existing !== container) container = existing;
+
+  if (!initialAuthCardHtml && container.querySelector("#login-form")) {
+    initialAuthCardHtml = container.innerHTML;
+  } else if (initialAuthCardHtml && !container.querySelector("#login-form")) {
+    container.innerHTML = initialAuthCardHtml;
+  }
 
   const tabLogin  = container.querySelector("#tab-login");
   const tabRegister = container.querySelector("#tab-register");
@@ -392,93 +533,75 @@
    el.hidden = !msg;
   }
 
-  // ── Login ──
+  // ── Login with automatic reconnection ──
   loginForm.addEventListener("submit", async (e) => {
-   e.preventDefault();
-   fail(loginErr, "");
-   const email  = loginForm.querySelector("#login-email").value.trim().toLowerCase();
-   const password = loginForm.querySelector("#login-password").value;
-   if (!validEmail(email)) return fail(loginErr, "Enter a valid email address.");
-   if (!password) return fail(loginErr, "Enter your password.");
+    e.preventDefault();
+    fail(loginErr, "");
+    const email  = loginForm.querySelector("#login-email").value.trim().toLowerCase();
+    const password = loginForm.querySelector("#login-password").value;
+    if (!validEmail(email)) return fail(loginErr, "Enter a valid email address.");
+    if (!password) return fail(loginErr, "Enter your password.");
 
-   const btn = loginForm.querySelector("#login-submit");
-   btn.disabled = true;
-   btn.textContent = "Signing in…";
+    const btn = loginForm.querySelector("#login-submit");
+    btn.disabled = true;
+    btn.textContent = "Signing in…";
 
-   // Pre-flight: verify the API is configured and reachable before attempting login.
-   try {
-    if (!window.Api.isConfigured()) {
-     const cfgErr = window.Api.configError();
-     fail(loginErr, (cfgErr && cfgErr.message) || "API base URL is not configured. Contact your administrator.");
-     return;
-    }
-    const healthy = await window.Api.health();
-    if (!healthy) {
-     fail(loginErr, "Backend is not reachable. Please start the FastAPI server (port 8000) and try again, or contact your administrator if the problem persists.");
-     return;
-    }
-   } catch (preflightErr) {
-    fail(loginErr, preflightErr.message || "Unable to reach the backend. Check your network and API configuration.");
-    return;
-   }
-
-   try {
     let loggedIn = false;
-    const sb = await initSupabase();
-    if (sb) {
-     const { data, error } = await sb.auth.signInWithPassword({ email, password });
-     if (!error && data && data.session) {
-      activeAccessToken = data.session.access_token;
-      currentUser = await window.Api.get("/api/auth/me");
-      loggedIn = true;
-     }
-    }
+    const maxAttempts = 3;
 
-    // If not logged in via Supabase, attempt backend API login
-    if (!loggedIn) {
-     try {
-      const res = await window.Api.post("/api/auth/login", { email, password });
-      if (res && res.user) {
-       currentUser = res.user;
-       activeAccessToken = "";
-       loggedIn = true;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const sb = await initSupabase();
+        if (sb) {
+          const { data, error } = await sb.auth.signInWithPassword({ email, password });
+          if (!error && data && data.session) {
+            activeAccessToken = data.session.access_token;
+            currentUser = await window.Api.get("/api/auth/me");
+            loggedIn = true;
+            break;
+          }
+        }
+
+        const res = await window.Api.post("/api/auth/login", { email, password });
+        if (res && res.user) {
+          currentUser = res.user;
+          activeAccessToken = "";
+          loggedIn = true;
+          break;
+        }
+      } catch (err) {
+        if (err.status === 403 || (err.message && err.message.toLowerCase().includes("not verified"))) {
+          btn.disabled = false;
+          btn.textContent = "Sign in";
+          showEmailVerificationPanel(container, email);
+          return;
+        }
+        if (err.status === 401) {
+          fail(loginErr, "Incorrect email or password. Please try again.");
+          break;
+        }
+        if (attempt < maxAttempts && (err.status === 0 || err.status === 503 || (err.message && err.message.includes("connect")))) {
+          btn.textContent = "Connecting to server…";
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        fail(loginErr, err.status === 401 ? "Incorrect email or password. Please try again." : (err.message || "Sign in failed. Please try again."));
+        break;
       }
-     } catch (apiErr) {
-      if (apiErr.configError) {
-       fail(loginErr, apiErr.message || "API is not configured. Contact your administrator.");
-      } else if (apiErr.status === 401) {
-       fail(loginErr, "Incorrect email or password. Please try again.");
-      } else if (apiErr.status === 0) {
-       fail(loginErr, "Cannot reach the backend. Make sure the FastAPI server is running on port 8000.");
-      } else {
-       fail(loginErr, apiErr.message || "Sign in failed.");
-      }
-      return;
-     }
     }
 
     if (loggedIn) {
-     window.App.toast("Signed in.", "success");
-     window.App.showApp();
-     window.App.navigate("dashboard");
+      fail(loginErr, "");
+      window.App.toast("Signed in.", "success");
+      window.App.showApp();
+      window.App.navigate("dashboard");
     }
-   } catch (err) {
-    if (err.configError) {
-     fail(loginErr, err.message || "API is not configured. Contact your administrator.");
-    } else if (err.status === 401) {
-     fail(loginErr, "Incorrect email or password. Please try again.");
-    } else if (err.status === 0) {
-     fail(loginErr, "Cannot reach the backend. Make sure the FastAPI server is running on port 8000.");
-    } else {
-     fail(loginErr, err.message || "Sign in failed.");
-    }
-   } finally {
+
     btn.disabled = false;
     btn.textContent = "Sign in";
-   }
   });
 
-  // Forgot password link
+    // Forgot password link
   const forgotLink = loginForm.querySelector("#forgot-password-link");
   if (forgotLink) {
    forgotLink.addEventListener("click", (e) => {
@@ -493,18 +616,11 @@
    fail(regErr, "");
    const fullName = registerForm.querySelector("#reg-name").value.trim();
    const email  = registerForm.querySelector("#reg-email").value.trim().toLowerCase();
-   const phoneEl = registerForm.querySelector("#reg-phone");
-   const phone  = phoneEl ? phoneEl.value.trim() : "";
    const p1    = registerForm.querySelector("#reg-password").value;
    const p2    = registerForm.querySelector("#reg-password2").value;
 
    if (fullName && fullName.length > 120) return fail(regErr, "Name is too long (max 120 characters).");
    if (!validEmail(email)) return fail(regErr, "Enter a valid email address.");
-   if (!phone) return fail(regErr, "Phone number is required.");
-   const digitsOnly = phone.replace(/[\s\-\(\)\.]+/g, "");
-   if (!/^\+?[1-9]\d{6,14}$/.test(digitsOnly)) {
-    return fail(regErr, "Enter a valid phone number (e.g. +91 98765 43210 or 10-digit Indian mobile number).");
-   }
    if (p1.length < 8) return fail(regErr, "Password must be at least 8 characters.");
    if (/^\s*$/.test(p1)) return fail(regErr, "Password cannot be only whitespace.");
    if (p1.toLowerCase() === p1 && !/\d/.test(p1)) {
@@ -517,58 +633,33 @@
    btn.textContent = "Creating account…";
 
    try {
-    let registered = false;
-    const sb = await initSupabase();
-    if (sb) {
-     const { data, error } = await sb.auth.signUp({
-      email,
-      password: p1,
-      options: { data: { full_name: fullName, phone: phone } },
-     });
-     if (!error && data) {
-      if (data.session) {
-       activeAccessToken = data.session.access_token;
-       currentUser = await window.Api.get("/api/auth/me");
-       window.App.toast("Account created. Welcome!", "success");
-       window.App.showApp();
-       window.App.navigate("dashboard");
-       registered = true;
-      } else {
-       // Confirmation email flow
-       fail(regErr, "");
-       const msgEl = registerForm.querySelector("#register-error");
-       if (msgEl) {
-        msgEl.textContent = "✓ Account created! Check your inbox for a confirmation email before signing in.";
-        msgEl.style.color = "var(--success, green)";
-        msgEl.hidden = false;
-       }
-       showTab("login");
-       registered = true;
-      }
-     }
-    }
-
-    // If Supabase was not used or failed, try backend registration
-    if (!registered) {
-     try {
-      const res = await window.Api.post("/api/auth/register", {
-       email,
-       password: p1,
-       full_name: fullName,
-       phone: phone,
-      });
-      if (res && res.user) {
-       currentUser = res.user;
-       activeAccessToken = "";
-       window.App.toast("Account created. Welcome!", "success");
-       window.App.showApp();
-       window.App.navigate("dashboard");
-       registered = true;
-      }
-     } catch (apiErr) {
-      fail(regErr, apiErr.message || "Registration failed. Please try again.");
+    const res = await window.Api.post("/api/auth/register", {
+     email,
+     password: p1,
+     full_name: fullName,
+    });
+    if (res && res.user) {
+     if (res.requires_verification || !res.user.email_verified) {
+      showEmailVerificationPanel(container, email);
+      window.App.toast("Verification code sent to your email. Enter the 6-digit code to complete registration.", "info");
       return;
      }
+     currentUser = res.user;
+     activeAccessToken = "";
+     try {
+      const sb = await initSupabase();
+      if (sb) {
+       await sb.auth.signUp({
+        email,
+        password: p1,
+        options: { data: { full_name: fullName } },
+       });
+      }
+     } catch (_) {}
+     window.App.toast(res.message || "Account created successfully.", "success");
+     window.App.showApp();
+     window.App.navigate("dashboard");
+     return;
     }
    } catch (err) {
     fail(regErr, err.message || "Registration failed. Please try again.");

@@ -29,7 +29,7 @@ from ..models import (
     ActivityLog, DateCandidate, OcrEvidence, Product, ProductImage, Scan, ScanJob,
     User, UserSettings,
 )
-from ..routers.products import _recompute_status, run_user_reminders
+from ..routers.products import _recompute_status, _reset_reminders_for_date_change, run_user_reminders
 from ..schemas import AnalyzeOut, ConfirmScanIn, ScanDetailOut, ScanJobOut, ScanOut
 from ..services.category_classifier import normalize_category
 from ..services.ocr_service import ocr_service
@@ -315,6 +315,115 @@ def _persist_analysis(
     return scan, result
 
 
+
+def _auto_save_scan_as_product(
+    db, user_id: int, settings_row, scan: Scan, result: AnalysisResult,
+    saved_images: list[ProductImage],
+) -> Product:
+    """Permanently persist a successfully analyzed scan as a Product in SQLite.
+
+    Idempotent: if this scan or an identical product already exists, returns that Product.
+    Ensures that uploaded original images and analysis results are permanently stored
+    without depending on a subsequent frontend HTTP request.
+    """
+    if scan.product_id:
+        existing = db.get(Product, scan.product_id)
+        if existing and existing.user_id == user_id:
+            return existing
+
+    name = (result.product_name or "").strip() or "Scanned Product"
+    category = normalize_category(result.category or getattr(settings_row, "default_category", "Other"))
+    brand = (result.brand or "").strip()
+    batch = (result.batch_number or "").strip()
+    expiry_date = result.expiry_date
+    mfg_date = result.mfg_date
+    expiry_precision = result.expiry_precision or "day"
+    notes = "Automatically saved from product scan."
+
+    batch_key = hashlib.sha256(
+        f"{name}|{expiry_date}|{category}|{batch}".encode()
+    ).hexdigest()[:32]
+
+    # Check for existing duplicate product for this user
+    existing = db.execute(select(Product).where(
+        Product.user_id == user_id,
+        Product.name == name,
+        Product.expiry_date == expiry_date,
+        Product.batch_key == batch_key,
+    )).scalar_one_or_none()
+
+    if existing:
+        scan.product_id = existing.id
+        scan.outcome = "saved"
+        for img in saved_images:
+            img.product_id = existing.id
+        db.commit()
+        return existing
+
+    product = Product(
+        user_id=user_id,
+        name=name,
+        category=category,
+        brand=brand,
+        batch_number=batch,
+        notes=notes,
+        mfg_date=mfg_date,
+        expiry_date=expiry_date,
+        expiry_precision=expiry_precision,
+        date_role=result.date_role or "unknown",
+        trust_score=result.trust_score or 0,
+        date_source="derived" if result.derived_explanation else "ocr",
+        derived_explanation=result.derived_explanation or "",
+        reminder_enabled=True,
+        batch_key=batch_key,
+        scan_count=1,
+    )
+    _recompute_status(
+        product,
+        getattr(settings_row, "expiry_soon_days", 30),
+        local_today(getattr(settings_row, "timezone", None)),
+    )
+    db.add(product)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        existing = db.execute(select(Product).where(
+            Product.user_id == user_id,
+            Product.name == name,
+            Product.expiry_date == expiry_date,
+            Product.batch_key == batch_key,
+        )).scalar_one_or_none()
+        if existing:
+            scan.product_id = existing.id
+            scan.outcome = "saved"
+            for img in saved_images:
+                img.product_id = existing.id
+            db.commit()
+            return existing
+        raise
+
+    for img in saved_images:
+        img.product_id = product.id
+    scan.product_id = product.id
+    scan.outcome = "saved"
+
+    db.add(ActivityLog(
+        user_id=user_id,
+        action="product_autosave_from_scan",
+        entity_type="product",
+        entity_id=str(product.id),
+        detail=f"Auto-saved '{name}' from scan {scan.id}",
+    ))
+    db.commit()
+    db.refresh(product)
+    try:
+        run_user_reminders(db, user_id)
+    except Exception:
+        logger.exception("Could not generate reminders for user %s", user_id)
+    return product
+
+
 def _analyze_out(scan: Scan, result: AnalysisResult,
                  saved_images: list[ProductImage], ref) -> AnalyzeOut:
     return AnalyzeOut(
@@ -327,9 +436,11 @@ def _analyze_out(scan: Scan, result: AnalysisResult,
         product_name_confidence=result.product_name_confidence,
         batch_number=result.batch_number, extraction_score=result.extraction_score,
         brand=result.brand, brand_confidence=result.brand_confidence,
+        mrp=getattr(result, "mrp", ""),
         field_extraction_breakdown=result.field_extraction_breakdown,
         status=result.status, trust_score=result.trust_score,
         mfg_date=result.mfg_date, expiry_date=result.expiry_date,
+        days_remaining=(result.expiry_date - ref).days if result.expiry_date else None,
         expiry_precision=result.expiry_precision, date_role=result.date_role,
         derived_explanation=result.derived_explanation, ambiguous=result.ambiguous,
         explanation=result.explanation,
@@ -345,6 +456,8 @@ def _analyze_out(scan: Scan, result: AnalysisResult,
                     for img in saved_images],
         reference_date=ref, ocr_engine=result.ocr_engine,
         analysis_ok=result.analysis_ok, error=result.error,
+        product_id=getattr(scan, "product_id", None),
+        saved=(getattr(scan, "outcome", "") == "saved" and bool(getattr(scan, "product_id", None))),
     )
 
 
@@ -363,6 +476,11 @@ def analyze_upload(
     scan, result = _persist_analysis(
         db, user.id, settings_row, saved_images, decoded_images, image_meta, ref
     )
+    if result.analysis_ok is not False:
+        try:
+            _auto_save_scan_as_product(db, user.id, settings_row, scan, result, saved_images)
+        except Exception:
+            logger.exception("Auto-save failed in sync analyze for scan %s", scan.id)
     return _analyze_out(scan, result, saved_images, ref)
 
 
@@ -381,17 +499,28 @@ def create_scan_job(
     progress and survive a page reload without losing the upload.
     """
     # Prevent duplicate scan jobs for the same user while a job is queued or running
-    existing_job = db.execute(
+    existing_job_row = db.execute(
         select(ScanJob).where(
             ScanJob.user_id == user.id,
             ScanJob.status.in_(["queued", "running"])
-        )
+        ).order_by(ScanJob.id.desc())
     ).first()
-    if existing_job:
-        raise HTTPException(
-            status_code=429,
-            detail="A scan is already in progress for this account. Please wait until it completes."
-        )
+    if existing_job_row:
+        prev_job = existing_job_row[0]
+        now_dt = datetime.now(timezone.utc)
+        job_dt = prev_job.created_at
+        if job_dt.tzinfo is None:
+            job_dt = job_dt.replace(tzinfo=timezone.utc)
+        if (now_dt - job_dt).total_seconds() > 45:
+            prev_job.status = "failed"
+            prev_job.stage = "Timed out"
+            prev_job.error = "Previous scan timed out before completion."
+            db.commit()
+        else:
+            raise HTTPException(
+                status_code=429,
+                detail="A scan is already in progress for this account. Please wait until it completes."
+            )
     saved_images, _decoded, _meta = _save_uploads(db, user.id, files)
     ref = _reference_date(reference_date, settings_row)
     job = ScanJob(
@@ -532,6 +661,11 @@ def _run_scan_job(job_id: int) -> None:
                 db, job.user_id, settings_row, images, decoded, metas, ref,
                 progress_cb=report,
             )
+            if result.analysis_ok is not False:
+                try:
+                    _auto_save_scan_as_product(db, job.user_id, settings_row, scan, result, images)
+                except Exception:
+                    logger.exception("Auto-save failed in scan job for scan %s", scan.id)
             payload = _analyze_out(scan, result, images, ref).model_dump(mode="json")
             job = db.get(ScanJob, job_id)
             if job is None:
@@ -576,6 +710,7 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
     if scan.outcome == "saved" and scan.product_id:
         saved = db.get(Product, scan.product_id)
         if saved is not None and saved.user_id == user.id:
+            old_exp = saved.expiry_date
             saved.name = payload.name
             saved.category = normalize_category(payload.category)
             saved.brand = payload.brand.strip()
@@ -587,11 +722,16 @@ def confirm_scan(scan_id: int, payload: ConfirmScanIn, user: CurrentUser, db: Db
             saved.mfg_date = payload.mfg_date
             saved.reminder_enabled = payload.reminder_enabled
             _recompute_status(saved, settings_row.expiry_soon_days, local_today(getattr(settings_row, "timezone", None)))
+            _reset_reminders_for_date_change(db, user.id, saved.id, old_exp, saved.expiry_date)
             db.commit()
             db.refresh(saved)
+            try:
+                run_user_reminders(db, user.id)
+            except Exception:
+                pass
             response.status_code = status.HTTP_200_OK
             return {"product_id": saved.id, "scan_id": scan.id, "status": saved.status,
-                    "message": "This scan was already saved.", "already_saved": True}
+                    "message": "Product record updated.", "already_saved": True}
 
     date_changed = (payload.expiry_date != scan.expiry_date) or (payload.mfg_date != scan.mfg_date)
     if scan.ambiguous and not date_changed and not payload.date_confirmed:
@@ -892,7 +1032,18 @@ def get_image(
         path = settings.upload_path / img.stored_name
         media_type = img.mime_type
     if not path.is_file():
-        raise HTTPException(status_code=404, detail="Image file missing.")
+        from fastapi.responses import Response
+        import html
+        name_esc = html.escape((img.original_name or "Product Image")[:40])
+        svg_content = f"""<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+  <rect width="100%" height="100%" fill="#f8fafc"/>
+  <rect x="15" y="15" width="370" height="270" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
+  <circle cx="200" cy="115" r="42" fill="#e2e8f0"/>
+  <path d="M185 110 h30 M200 95 v30" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
+  <text x="200" y="185" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="bold" fill="#1e293b" text-anchor="middle">Product Photo</text>
+  <text x="200" y="215" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#64748b" text-anchor="middle">{name_esc}</text>
+</svg>"""
+        return Response(content=svg_content, media_type="image/svg+xml", headers={"Cache-Control": "no-cache"})
     if settings.upload_path.resolve() not in path.resolve().parents:
         raise HTTPException(status_code=404, detail="Image not found.")
     return FileResponse(path, media_type=media_type,
@@ -957,9 +1108,11 @@ def reanalyze_scan(scan_id: int, user: CurrentUser, db: DbDep,
         product_name_confidence=result.product_name_confidence,
         batch_number=result.batch_number, extraction_score=result.extraction_score,
         brand=result.brand, brand_confidence=result.brand_confidence,
+        mrp=getattr(result, "mrp", ""),
         field_extraction_breakdown=result.field_extraction_breakdown,
         status=result.status, trust_score=result.trust_score,
         mfg_date=result.mfg_date, expiry_date=result.expiry_date,
+        days_remaining=(result.expiry_date - ref).days if result.expiry_date else None,
         expiry_precision=result.expiry_precision, date_role=result.date_role,
         derived_explanation=result.derived_explanation, ambiguous=result.ambiguous,
         explanation=result.explanation,

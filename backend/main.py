@@ -6,6 +6,7 @@ Run:
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -63,9 +64,9 @@ def start_scheduler() -> None:
     from .services.reminder_service import run_archive_job, run_reminder_job, scheduler_state
     from .services.scheduler_lock import SchedulerLock
 
-    if not settings.scheduler_enabled:
+    if not settings.scheduler_enabled or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("TESTING"):
         scheduler_state["enabled"] = False
-        logger.info("Scheduler disabled by configuration.")
+        logger.info("Scheduler disabled by configuration or during testing.")
         return
     if _scheduler is not None and _scheduler.running:
         logger.info("Scheduler already running in this process; not starting another.")
@@ -88,7 +89,7 @@ def start_scheduler() -> None:
         return
     _scheduler_lock = lock
 
-    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
     scheduler.add_job(run_reminder_job, "interval",
                       minutes=settings.scheduler_interval_minutes,
                       id="reminders", replace_existing=True, max_instances=1,
@@ -100,7 +101,7 @@ def start_scheduler() -> None:
     _scheduler = scheduler
     scheduler_state["enabled"] = True
     scheduler_state["running"] = bool(scheduler.running)
-    logger.info("Scheduler started: reminders every %s min, archive daily 03:17 UTC.",
+    logger.info("Scheduler started: reminders every %s min, archive daily 03:17 IST.",
                 settings.scheduler_interval_minutes)
 
 
@@ -131,7 +132,8 @@ async def lifespan(app: FastAPI):
     # Warm the OCR engine in the background so the first scan isn't blocked by
     # model loading; readiness is reported honestly via /api/health.
     import threading
-    threading.Thread(target=ocr_service.warm_up, daemon=True, name="ocr-warmup").start()
+    if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("TESTING"):
+        threading.Thread(target=ocr_service.warm_up, daemon=True, name="ocr-warmup").start()
     try:
         yield
     finally:
@@ -165,12 +167,41 @@ app.add_middleware(
 )
 
 
+def check_https_redirect(proto: str, host: str, url_str: str) -> str | None:
+    """Determine if an incoming request must be upgraded to HTTPS."""
+    is_production = settings.is_production or settings.enforce_https
+    is_local = host in ("localhost", "127.0.0.1", "testclient") or host.endswith(".local")
+    if is_production and proto != "https" and not is_local:
+        if url_str.startswith("http://"):
+            return "https://" + url_str[7:]
+        return "https://" + url_str
+    return None
+
+
 @app.middleware("http")
-async def security_headers(request: Request, call_next):
+async def enforce_https_and_security_headers(request: Request, call_next):
+    """1. Enforce HTTPS for production requests.
+    2. Add Strict-Transport-Security (HSTS), X-Content-Type-Options, X-Frame-Options, Referrer-Policy.
+    """
+    from fastapi.responses import RedirectResponse
+    is_production = settings.is_production or settings.enforce_https
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme).lower()
+    host = request.url.hostname or ""
+    is_local = host in ("localhost", "127.0.0.1", "testclient") or host.endswith(".local")
+
+    redirect_url = check_https_redirect(proto, host, str(request.url))
+    if redirect_url:
+        return RedirectResponse(url=redirect_url, status_code=status.HTTP_301_MOVED_PERMANENTLY)
+
     response = await call_next(request)
+
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
+
+    if (proto == "https" or is_production) and not is_local:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
+
     return response
 
 
@@ -199,17 +230,25 @@ app.include_router(settings_router.router, dependencies=protected)
 
 @app.get("/api/csrf")
 def issue_csrf(request: Request):
-    """Bootstrap CSRF token for clients (mirrors the readable cookie)."""
+    """Bootstrap cryptographically signed CSRF token with expiration timestamp for clients."""
     from fastapi.responses import JSONResponse as _JSON
+    from .security import generate_csrf_token, is_cookie_secure, verify_csrf_token
+
     token = request.cookies.get(settings.csrf_cookie_name, "")
-    if not token:
-        import secrets
-        token = secrets.token_urlsafe(32)
+    valid, reason = verify_csrf_token(token) if token else (False, "missing")
+
+    if not valid:
+        token = generate_csrf_token()
         resp = _JSON(content={"csrf_token": token})
-        resp.set_cookie(settings.csrf_cookie_name, token,
-                        max_age=settings.session_hours * 3600,
-                        httponly=False, samesite="lax",
-                        secure=settings.cookie_secure, path="/")
+        resp.set_cookie(
+            key=settings.csrf_cookie_name,
+            value=token,
+            max_age=settings.csrf_token_ttl_hours * 3600,
+            httponly=False,
+            samesite=settings.cookie_samesite.lower(),
+            secure=is_cookie_secure(request),
+            path="/",
+        )
         return resp
     return {"csrf_token": token}
 

@@ -24,7 +24,7 @@ from .ocr_service import OcrLine
 CATEGORY_NAMES = list(CANONICAL_CATEGORIES)
 
 BATCH_RE = re.compile(
-    r"\b(?:batch(?:\s*(?:no\.?|number|#))?|b\.?\s*no\.?|lot(?:\s*no\.?)?|code)"
+    r"\b(?:batch(?:\s*(?:no\.?|number|#))?|b\.?\s*no\.?|d\.?\s*no\.?|dno|lot(?:\s*no\.?)?|code)"
     r"\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-\/]{2,24})\b",
     re.IGNORECASE,
 )
@@ -35,15 +35,19 @@ BRAND_RE = re.compile(
     r"mfg\.?\s*by|made\s*by|packed\s*by)\s*[:\-]\s*(.{2,80})",
     re.IGNORECASE,
 )
+MRP_RE = re.compile(
+    r"\b(?:m\.?r\.?p\.?|m\.?r\s*p[r\.]?|max(?:imum)?\s*retail\s*price|price)\s*[:.\-]?(?:\s*(?:rs\.?|inr|₹))?\s*([0-9]+(?:\.[0-9]{1,2})?)\b",
+    re.IGNORECASE,
+)
 DATE_OR_LABEL_RE = re.compile(
-    r"\b(exp|expiry|expires|use\s*by|best\s*before|bb|mfg|mfd|manufactur|packed|pkd|"
+    r"\b(exp|expiry|expires|use\s*by|best\s*before|bb|mfg|mfd|manufactur|packed|pkd|incl|tax|taxes|taxcs|inclusive|dno|statutory|license|licence|"
     r"shelf\s*life|batch|lot|barcode|ingredients?|nutrition|allergen|storage|"
     r"net\s*(?:wt|weight)|price|mrp|www\.|http|www|tel|phone|address|"
     r"made\s*in|country\s*of\s*origin)\b",
     re.IGNORECASE,
 )
 NON_NAME_WORDS = {
-    "ingredients", "nutrition", "allergen", "storage", "directions", "warning",
+    "ingredients", "nutrition", "allergen", "storage", "directions", "warning", "tax", "taxes", "taxcs", "incl", "inclusive", "dno", "all",
     "www", "http", "net", "wt", "weight", "mrp", "price", "barcode", "batch",
     "lot", "exp", "expiry", "mfg", "mfd", "best", "before", "use", "by",
     "manufactured", "packed", "shelf", "life", "keep", "refrigerate", "serving",
@@ -65,6 +69,8 @@ class ProductFields:
     batch_confidence: float = 0.0
     brand: str = ""
     brand_confidence: float = 0.0
+    mrp: str = ""
+    mrp_confidence: float = 0.0
     evidence: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -81,6 +87,8 @@ class ProductFields:
             "batch_confidence": round(self.batch_confidence, 3),
             "brand": self.brand,
             "brand_confidence": round(self.brand_confidence, 3),
+            "mrp": self.mrp,
+            "mrp_confidence": round(self.mrp_confidence, 3),
             "evidence": self.evidence,
         }
 
@@ -109,6 +117,10 @@ def _name_plausibility(text: str) -> float:
     t = _normalise(text)
     if not t or len(t) < 3 or len(t) > 90:
         return 0.0
+    if t.startswith("(") or t.startswith("{") or t.startswith("[") or t.endswith(")") or t.endswith("}"):
+        return 0.0
+    if re.search(r"\b(tax|taxes|taxcs|incl|inclusive|dno|mrp)\b", t, re.IGNORECASE):
+        return 0.0
     if _is_date_or_label_line(t):
         return 0.0
     letters = _letters_ratio(t)
@@ -126,6 +138,13 @@ def _name_plausibility(text: str) -> float:
         return 0.0
     if t.endswith(":") or t.endswith(";"):
         return 0.0
+    dosage_forms = {
+        "gel", "cream", "tablets", "tablet", "capsules", "capsule", "syrup",
+        "drops", "lotion", "ointment", "suspension", "solution", "injection"
+    }
+    if len(words) == 1 and low_words & dosage_forms:
+        return 0.08
+
     score = 0.55 + 0.25 * letters
     if t.isupper():
         score += 0.10
@@ -171,6 +190,20 @@ def _brand_from_lines(lines: list[OcrLine]) -> tuple[str, float, list[str]]:
     return "", 0.0, []
 
 
+def _mrp_from_lines(lines: list[OcrLine]) -> tuple[str, float, list[str]]:
+    """Extract MRP/price from label if present."""
+    for line in lines:
+        m = MRP_RE.search(line.text or "")
+        if not m:
+            continue
+        val = m.group(1).strip()
+        if val:
+            return f"Rs. {val}", max(0.0, min(1.0, float(line.confidence))), [
+                f"MRP/price pattern in OCR text: {line.text!r}"
+            ]
+    return "", 0.0, []
+
+
 def extract_product_fields(
     lines: list[OcrLine], default_category: str = "Other"
 ) -> ProductFields:
@@ -206,7 +239,16 @@ def extract_product_fields(
     fields = ProductFields(category=default_category)
     if best is not None:
         score, line, text = best
-        fields.product_name = text[:200]
+        combined_text = text
+        try:
+            best_idx = usable.index(line)
+            if best_idx + 1 < len(usable):
+                nxt = _normalise(usable[best_idx + 1].text)
+                if nxt.upper() in {"GEL", "CREAM", "TABLETS", "TABLET", "CAPSULES", "CAPSULE", "SYRUP", "DROPS", "LOTION", "OINTMENT", "SUSPENSION"}:
+                    combined_text = f"{text} {nxt}"
+        except Exception:
+            pass
+        fields.product_name = combined_text[:200]
         # The reported name confidence is the OCR confidence discounted by the
         # linguistic plausibility of the line; never an invented value.
         fields.name_confidence = max(
@@ -242,6 +284,12 @@ def extract_product_fields(
         fields.brand = brand
         fields.brand_confidence = brand_conf
         fields.evidence.extend(brand_evidence)
+
+    mrp, mrp_conf, mrp_evidence = _mrp_from_lines(usable)
+    if mrp:
+        fields.mrp = mrp
+        fields.mrp_confidence = mrp_conf
+        fields.evidence.extend(mrp_evidence)
 
     return fields
 

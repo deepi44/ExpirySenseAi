@@ -1,4 +1,4 @@
-/* notifications.js — Real notifications list, unread counters, reminder scheduling status, and email test. */
+/* notifications.js — Real notifications list, unread counters, and automated reminder scheduling status. */
 (function () {
  "use strict";
 
@@ -104,93 +104,93 @@
   var email = st.email || {};
   var isRunning = sched.running && sched.enabled;
 
+  var hasNotifApi = ("Notification" in window);
+  var notifPerm = hasNotifApi ? Notification.permission : "unsupported";
+  var browserBtnText = "Enable browser alerts";
+  var browserBtnCls = "btn small";
+  if (notifPerm === "granted") {
+    browserBtnText = "✓ Browser alerts active";
+    browserBtnCls = "btn small safe";
+  } else if (notifPerm === "denied") {
+    browserBtnText = "⚠️ Browser alerts blocked";
+    browserBtnCls = "btn small muted";
+  }
+
   box.innerHTML =
    '<div class="card soft" style="margin-bottom: 1rem;">' +
     '<div class="row between">' +
-     '<strong> Automated Reminder Engine Status</strong>' +
+     '<strong>Automated Reminder Engine Status</strong>' +
      '<span class="badge-status ' + (isRunning ? 'safe' : 'soon') + '">' + (isRunning ? 'ACTIVE (INTERVAL: ' + (sched.interval_minutes || 15) + 'M)' : 'DISABLED') + '</span>' +
     '</div>' +
-    '<div class="grid cols-3" style="gap: .7rem; margin-top: .6rem;">' +
-     '<div>' +
-      '<span class="tiny muted uppercase">Scheduler Runs</span><br>' +
-      '<strong>' + (sched.runs || 0) + ' runs (' + (sched.created_notifications || 0) + ' sent)</strong>' +
+    '<div class="summary-stats-grid" style="margin: .85rem 0;">' +
+     '<div class="summary-stat-box info">' +
+      '<span class="stat-label">Scheduler Runs</span>' +
+      '<strong class="stat-num" style="font-size: 1.25rem;">' + (sched.runs || 0) + ' <span style="font-size: .85rem; font-weight: normal; color: var(--muted);">(' + (sched.created_notifications || 0) + ' sent)</span></strong>' +
      '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase">External delivery</span><br>' +
-      '<strong>' + (email.configured ? 'Email configured (' + esc(email.host || "") + ')' : 'In-app only') + '</strong>' +
+     '<div class="summary-stat-box safe">' +
+      '<span class="stat-label">Real User Email Alerts</span>' +
+      '<strong class="stat-num" style="font-size: 1.1rem; color: var(--text);">' + (email.configured ? 'Configured & Active' : 'SMTP Missing (In-App Only)') + '</strong>' +
      '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase">Active Reminder Thresholds</span><br>' +
-      '<strong>' + ((st.user_reminder_days || []).join(", ") || "30, 15, 7, 3, 1") + ' days</strong>' +
+     '<div class="summary-stat-box warning">' +
+      '<span class="stat-label">Reminder Thresholds</span>' +
+      '<strong class="stat-num" style="font-size: 1.1rem; color: var(--text);">' + ((st.user_reminder_days || []).join(", ") || "30, 7, 3, 1, 0") + ' days</strong>' +
      '</div>' +
     '</div>' +
-    '<div class="row gap" style="margin-top: .8rem;">' +
-     '<button class="btn small" type="button" data-run-now>Check reminders now</button>' +
-     (email.configured ? '<button class="btn small" type="button" data-test-email>Send test email</button>' : '') +
-     '<button class="btn small" type="button" data-enable-browser-notif>Enable browser alerts</button>' +
+    '<div class="row gap" style="margin-top: .8rem; flex-wrap: wrap;">' +
+     '<button class="btn small primary" type="button" data-run-now>⚡ Check reminders now</button>' +
+     '<button class="' + browserBtnCls + '" type="button" data-enable-browser-notif>' + browserBtnText + '</button>' +
     '</div>' +
    '</div>';
 
   var btnRun = box.querySelector("[data-run-now]");
-  var btnEmail = box.querySelector("[data-test-email]");
-  var btnBrowser = box.querySelector("[data-enable-browser-notif]");
+    var btnBrowser = box.querySelector("[data-enable-browser-notif]");
 
-  btnRun.addEventListener("click", async function () {
-   btnRun.disabled = true;
-   btnRun.textContent = "Checking products…";
-   try {
-    var res = await window.Api.post("/api/notifications/reminders/run", {});
-    var ct = (res.result && res.result.created) || 0;
-    A().toast("Reminder check finished: " + ct + " new notification(s) created.", "success");
-    A().refreshBell();
-    reload(box.closest(".page"));
-   } catch (err) {
-    A().toast(A().errMsg(err), "error");
-   } finally {
-    btnRun.disabled = false;
-    btnRun.textContent = " Check & Trigger Reminders Now";
-   }
-  });
+    btnRun.addEventListener("click", async function () {
+     btnRun.disabled = true;
+     btnRun.textContent = "Checking products…";
+     try {
+      var res = await window.Api.post("/api/notifications/reminders/run", {});
+      var ct = (res.result && res.result.created) || 0;
+      A().toast("Reminder check completed: " + ct + " alert(s) processed.", "success");
+      A().refreshBell();
+      reload(box.closest(".page"));
+     } catch (err) {
+      A().toast(A().errMsg(err), "error");
+     } finally {
+      btnRun.disabled = false;
+      btnRun.textContent = "⚡ Check reminders now";
+     }
+    });
 
-  if (btnEmail) btnEmail.addEventListener("click", async function () {
-   btnEmail.disabled = true;
-   btnEmail.textContent = "Sending test email...";
-   try {
-    var res = await window.Api.post("/api/notifications/email/test", {});
-    if (res.sent) {
-     A().toast("SMTP server accepted the test email. Final delivery depends on the provider.", "success");
-     reload(box.closest(".page"));
-    } else {
-     A().toast(res.message || "Email is not configured.", "info");
-    }
-   } catch (err) {
-    var d = err.data && err.data.detail;
-    var msg = typeof d === "object" ? (d.message + " " + (d.hint || "")) : A().errMsg(err);
-    A().toast(msg, "error");
-   } finally {
-    btnEmail.disabled = false;
-    btnEmail.textContent = "Send test email";
-   }
-  });
-
-  btnBrowser.addEventListener("click", async function () {
-   if (!("Notification" in window)) {
-    A().toast("This browser does not support desktop notifications.", "info");
-    return;
-   }
-   try {
-    var perm = await Notification.requestPermission();
-    if (perm === "granted") {
-     await window.Api.post("/api/settings/notifications/browser", {});
-     new Notification("ExpirySense AI", { body: "Browser notifications are now active!" });
-     A().toast("Browser notifications enabled!", "success");
-    } else {
-     A().toast("Notification permission was " + perm + ".", "info");
-    }
-   } catch (err) {
-    A().toast(A().errMsg(err), "error");
-   }
-  });
+    btnBrowser.addEventListener("click", async function () {
+     if (!("Notification" in window)) {
+      A().toast("This browser does not support desktop notifications.", "info");
+      return;
+     }
+     if (Notification.permission === "granted") {
+      A().toast("Browser notifications are already enabled and active for this site.", "success");
+      new Notification("ExpirySense AI", { body: "Browser notifications are active!" });
+      return;
+     }
+     if (Notification.permission === "denied") {
+      A().toast("Notifications are blocked in your browser settings. To allow alerts, click the lock/settings icon in your browser address bar and enable Notifications.", "error");
+      return;
+     }
+     try {
+      var perm = await Notification.requestPermission();
+      if (perm === "granted") {
+       await window.Api.post("/api/settings/notifications/browser", {});
+       new Notification("ExpirySense AI", { body: "Browser notifications are now active!" });
+       A().toast("Browser notifications enabled!", "success");
+       reload(box.closest(".page"));
+      } else {
+       A().toast("Notification permission was " + perm + ". Alerts remain available in-app.", "info");
+       reload(box.closest(".page"));
+      }
+     } catch (err) {
+      A().toast(A().errMsg(err), "error");
+     }
+    });
  }
 
  async function render(page) {

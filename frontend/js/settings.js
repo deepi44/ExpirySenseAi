@@ -6,7 +6,7 @@
 
   var CATS = ["Medicine", "Food", "Cosmetics", "Other"];
   var TIMEZONES = [
-   "UTC", "Asia/Kolkata", "Asia/Dubai", "Asia/Singapore", "Asia/Tokyo",
+   "Asia/Kolkata", "UTC", "Asia/Dubai", "Asia/Singapore", "Asia/Tokyo",
    "Europe/London", "Europe/Berlin", "Europe/Paris", "Africa/Nairobi",
    "America/New_York", "America/Chicago", "America/Denver",
    "America/Los_Angeles", "America/Sao_Paulo", "Australia/Sydney"
@@ -14,9 +14,9 @@
 
   function detectedTimezone() {
    try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
    } catch (e) {
-    return "UTC";
+    return "Asia/Kolkata";
    }
   }
 
@@ -39,9 +39,8 @@
    var s = results[0];
    var channels = results[1];
    var email = channels.email || {};
-   var sms = channels.sms || {};
    var detected = detectedTimezone();
-   var currentTz = (s.timezone && s.timezone !== "UTC") ? s.timezone : detected;
+   var currentTz = s.timezone || "Asia/Kolkata";
    var tzOptions = TIMEZONES.slice();
    if (tzOptions.indexOf(currentTz) === -1) tzOptions.unshift(currentTz);
 
@@ -107,15 +106,8 @@
          '<div class="card soft" style="padding: .7rem; margin-left: 1.5rem;">' +
           '<div class="row between"><strong class="small">Email delivery</strong>' + badge(true, "CONFIGURED") + '</div>' +
           '<p class="tiny muted" style="margin: .3rem 0 0;">Recipient: ' + esc(email.recipient || "account email") + '<br>SMTP accepts messages from this server; final delivery still depends on the mail provider.</p>' +
-          '<div class="row" style="margin-top: .5rem;"><button class="btn small" type="button" data-test-email>Send test email</button></div>' +
+          '<p class="tiny muted" style="margin: .35rem 0 0; color: var(--success); font-weight: 600;">✓ Automated expiry alerts active (30, 7, 3, 1d, today & expired)</p>' +
          '</div>' : '<div class="form-note">Email delivery is not configured on this server. In-app reminders remain fully active. Configure SMTP settings to enable email delivery.</div>') +
-       (sms.configured
-        ? '<label class="check"><input id="st-sms" type="checkbox" ' + (s.sms_reminders_enabled ? 'checked' : '') + '> SMS expiry alerts</label>' +
-         '<div class="card soft" style="padding: .7rem; margin-left: 1.5rem;">' +
-          '<div class="row between"><strong class="small">SMS delivery</strong>' + badge(true, "CONFIGURED") + '</div>' +
-          '<p class="tiny muted" style="margin: .3rem 0 0;">Verified phone: ' +
-           (sms.verified ? esc(sms.recipient || "yes") : "not verified") + '<br>' + esc(sms.note || "") + '</p>' +
-         '</div>' : '<div class="form-note">SMS delivery is not configured. This deployment supports in-app alerts only. Configure SMS provider settings to enable SMS delivery.</div>') +
        '<label class="check"><input id="st-browser" type="checkbox" ' + (s.browser_notifications ? 'checked' : '') + '> Browser notifications while this tab is open (permission required)</label>' +
       '</div>' +
       '<p class="tiny muted" style="margin-top: .6rem;">No external delivery is reported as successful unless the provider accepted the message. In-app notifications are stored persistently.</p>' +
@@ -174,7 +166,6 @@
     }
 
     var emailEl = formBox.querySelector("#st-email");
-    var smsEl = formBox.querySelector("#st-sms");
     var tz = (formBox.querySelector("#st-tz").value || "").trim();
     if (!tz) {
      errEl.textContent = "Please enter your timezone (for example Asia/Kolkata).";
@@ -188,7 +179,6 @@
      default_category: formBox.querySelector("#st-cat").value,
      archive_policy_days: archive,
      email_reminders_enabled: emailEl ? emailEl.checked : false,
-     sms_reminders_enabled: smsEl ? smsEl.checked : false,
      browser_notifications: formBox.querySelector("#st-browser").checked,
      inapp_notifications: formBox.querySelector("#st-inapp").checked,
      theme: formBox.querySelector("#st-theme").value
@@ -222,21 +212,30 @@
     }
    });
 
-   var testBtn = formBox.querySelector("[data-test-email]");
-   if (testBtn) {
-    testBtn.addEventListener("click", async function () {
-     testBtn.disabled = true;
-     testBtn.textContent = "Sending\u2026";
-     try {
-      var r = await window.Api.post("/api/notifications/email/test", {});
-      A().toast(r.sent ? "Test email accepted by the SMTP server." : (r.message || "Test email failed."),
-           r.sent ? "success" : "error");
-      loadSettings(host);
-     } catch (err) {
-      A().toast(A().errMsg(err), "error");
-     } finally {
-      testBtn.disabled = false;
-      testBtn.textContent = "Send test email";
+   var browserCheck = formBox.querySelector("#st-browser");
+   if (browserCheck) {
+    browserCheck.addEventListener("change", async function () {
+     if (browserCheck.checked) {
+      if (!("Notification" in window)) {
+       A().toast("This browser does not support desktop notifications.", "info");
+       browserCheck.checked = false;
+       return;
+      }
+      if (Notification.permission === "denied") {
+       A().toast("Notifications are blocked in your browser settings. To allow, click the lock/settings icon in your address bar and enable Notifications.", "error");
+       browserCheck.checked = false;
+       return;
+      }
+      if (Notification.permission === "default") {
+       var perm = await Notification.requestPermission();
+       if (perm !== "granted") {
+        A().toast("Notification permission was " + perm + ".", "info");
+        browserCheck.checked = false;
+        return;
+       }
+      }
+      A().toast("Browser notifications active!", "success");
+      try { new Notification("ExpirySense AI", { body: "Browser notifications are now active!" }); } catch (_) {}
      }
     });
    }

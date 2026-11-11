@@ -4,7 +4,7 @@
 var page = null;
 var booted = false;
 var currentRoute = "";
-var ROUTES = ["dashboard", "scan", "notifications", "reports", "settings", "profile"];
+var ROUTES = ["dashboard", "products", "scan", "notifications", "reports", "settings", "profile"];
 function $(id) { return document.getElementById(id); }
 function esc(s) {
  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -14,19 +14,25 @@ function esc(s) {
 function fmtDate(v) {
  if (!v) return "\u2014";
  var d = new Date(String(v).length <= 10 ? String(v) + "T00:00:00" : v);
- return isNaN(d) ? esc(v) : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+ return isNaN(d) ? esc(v) : d.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric" });
 }
 function fmtDT(v) {
  if (!v) return "\u2014";
  var d = new Date(v);
- return isNaN(d) ? esc(v) : d.toLocaleString();
+ return isNaN(d) ? esc(v) : d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
 }
 function daysLeft(exp) {
  if (!exp) return null;
  var e = new Date(String(exp).length <= 10 ? String(exp) + "T00:00:00" : exp);
  if (isNaN(e)) return null;
- var t = new Date(); t.setHours(0, 0, 0, 0);
- return Math.round((e.getTime() - t.getTime()) / 86400000);
+ try {
+  var nowParts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  var t = new Date(nowParts + "T00:00:00");
+  return Math.round((e.getTime() - t.getTime()) / 86400000);
+ } catch (_) {
+  var d = new Date(); d.setHours(0, 0, 0, 0);
+  return Math.round((e.getTime() - d.getTime()) / 86400000);
+ }
 }
 function badge(st) {
  var m = { SAFE: ["safe", "SAFE"], EXPIRING_SOON: ["soon", "EXPIRING SOON"], EXPIRED: ["exp", "EXPIRED"], VERIFICATION_REQUIRED: ["ver", "NEEDS CHECK"] };
@@ -104,6 +110,31 @@ async function applyPrefs() {
  if (prefs.reduce_motion) doc.setAttribute("data-reduce-motion", "1"); else doc.removeAttribute("data-reduce-motion");
  document.body.classList.toggle("simple-mode", !!prefs.simple_mode);
 }
+async function checkBrowserNotifications() {
+ if (!("Notification" in window) || Notification.permission !== "granted") return;
+ try {
+  var r = await window.Api.get("/api/notifications?unread_only=true&page_size=10");
+  var items = (r && r.items) || [];
+  items.forEach(function (n) {
+   var key = "es_bnotif_" + n.id;
+   if (!sessionStorage.getItem(key)) {
+    sessionStorage.setItem(key, "1");
+    try {
+     var notif = new Notification(n.title, {
+      body: n.body,
+      icon: "/favicon.ico",
+      tag: n.dedupe_key || ("notif-" + n.id)
+     });
+     notif.onclick = function () {
+      window.focus();
+      navigate("notifications");
+     };
+    } catch (_) {}
+   }
+  });
+ } catch (_) {}
+}
+
 async function refreshBell() {
  var badge = document.getElementById("bell-count");
  if (!badge) return;
@@ -112,6 +143,7 @@ async function refreshBell() {
   var n = (r && r.unread) || 0;
   badge.textContent = n > 99 ? "99+" : String(n);
   badge.classList.toggle("hidden", n <= 0);
+  if (n > 0) checkBrowserNotifications();
  } catch (_) { badge.classList.add("hidden"); }
 }
 function markNav(route) {
@@ -194,13 +226,14 @@ function boot() {
  document.getElementById("bell-btn").addEventListener("click", function () { navigate("notifications"); });
  window.Auth.bindAuthForms();
  window.addEventListener("hashchange", render);
+ setInterval(refreshBell, 60000);
  render();
 }
 window.App = {
  esc: esc, fmtDate: fmtDate, fmtDT: fmtDT, daysLeft: daysLeft, badge: badge,
  scoreChip: scoreChip, toast: toast, confirmDlg: confirmDlg, loading: loading,
  emptyBox: emptyBox, errorBox: errorBox, errMsg: errMsg, navigate: navigate,
- showAuth: showAuth, showApp: showApp, render: render, refreshBell: refreshBell,
+ showAuth: showAuth, showApp: showApp, render: render, refreshBell: refreshBell, checkBrowserNotifications: checkBrowserNotifications,
  applyPrefs: applyPrefs, currentRoute: function () { return currentRoute; }
 };
 document.addEventListener("DOMContentLoaded", boot);

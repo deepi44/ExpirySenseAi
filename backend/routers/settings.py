@@ -11,10 +11,9 @@ from ..config import settings
 from ..dependencies import CurrentUser, CurrentUserSettings, DbDep
 from ..models import Notification, Product, Scan, UserSettings
 from ..schemas import SettingsOut, SettingsUpdate, SystemStatusOut
-from ..services.email_service import email_status, send_test_email
+from ..services.email_service import email_status
 from ..services.ocr_service import ocr_service
 from ..services.reminder_service import scheduler_state
-from ..services.sms_service import sms_status
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -57,11 +56,8 @@ def update_settings(payload: SettingsUpdate, user: CurrentUser,
 
 @router.get("/notification-channels")
 def notification_channels(user: CurrentUser, settings_row: CurrentUserSettings):
-    """Honest channel readiness for the UI. Never returns passwords or API keys."""
+    """Honest channel readiness for the UI. Email is the sole external notification channel."""
     email = email_status()
-    sms = sms_status()
-    phone = getattr(user, "phone", "") or ""
-    masked_phone = (phone[:3] + "*" * max(0, len(phone) - 5) + phone[-2:]) if len(phone) > 5 else ""
     return {
         "email": {
             "configured": email["configured"],
@@ -69,21 +65,13 @@ def notification_channels(user: CurrentUser, settings_row: CurrentUserSettings):
             "enabled_for_reminders": bool(settings_row.email_reminders_enabled),
             "recipient": user.email,
             "recipient_set": bool(user.email),
+            "verified": bool(getattr(user, "email_verified", False)),
             "from_email_set": email["from_email_set"],
             "hint": email["hint"],
-            "last_test": email.get("last_test", {}),
         },
-        "sms": {
-            **sms,
-            "enabled_for_reminders": bool(getattr(settings_row, "sms_reminders_enabled", False)),
-            "recipient": masked_phone,
-            "verified": bool(getattr(user, "phone_verified", False)),
-            "hint": (
-                "SMS alerts need SMS_PROVIDER plus provider credentials, and a verified "
-                "phone number on this account. Without them the app only records in-app "
-                "notifications and does not claim SMS delivery."
-            ),
-        },
+        "browser": {
+            "enabled": bool(settings_row.browser_notifications),
+        }
     }
 
 
@@ -108,6 +96,14 @@ def enable_browser_notifications(user: CurrentUser, settings_row: CurrentUserSet
     db.commit()
     return {"browser_notifications": True,
             "note": "Also grant permission in the browser prompt."}
+
+
+@router.delete("/notifications/browser")
+def disable_browser_notifications(user: CurrentUser, settings_row: CurrentUserSettings, db: DbDep):
+    """Server-side opt-out for browser notifications."""
+    settings_row.browser_notifications = False
+    db.commit()
+    return {"browser_notifications": False}
 
 
 @router.get("/export")

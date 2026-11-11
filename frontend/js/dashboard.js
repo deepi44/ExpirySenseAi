@@ -195,14 +195,16 @@ function activeItem(p) {
  return '<li class="inventory-row">' +
   thumbForProduct(p) +
   '<div class="inventory-main">' +
-   '<div class="row between" style="gap:.4rem;">' +
-    '<strong class="truncate">' + esc(p.name) + '</strong>' +
-    statusBadge(p.status, days) +
-   '</div>' +
-   '<span class="muted tiny">' + esc(p.category) + (p.brand ? ' · ' + esc(p.brand) : '') +
+   '<strong class="inventory-name truncate" title="' + esc(p.name) + '">' + esc(p.name) + '</strong>' +
+   '<span class="muted tiny inventory-sub truncate">' + esc(p.category) + (p.brand ? ' · ' + esc(p.brand) : '') +
     ' · ' + daysText(p.expiry_date, days) + '</span>' +
   '</div>' +
-  '<div class="inventory-side">' + A().scoreChip(p.trust_score) + '</div>' +
+  '<div class="inventory-status-col">' +
+   statusBadge(p.status, days) +
+  '</div>' +
+  '<div class="inventory-score-col">' +
+   A().scoreChip(p.trust_score) +
+  '</div>' +
  '</li>';
 }
 
@@ -211,13 +213,15 @@ function upcomingItem(u) {
  return '<li class="inventory-row">' +
   thumbForUpcoming(u) +
   '<div class="inventory-main">' +
-   '<div class="row between" style="gap:.4rem;">' +
-    '<strong class="truncate">' + esc(u.name) + '</strong>' +
-    statusBadge(u.status, days) +
-   '</div>' +
-   '<span class="muted tiny">' + A().fmtDate(u.expiry_date) + ' · ' + daysText(u.expiry_date, days) + '</span>' +
+   '<strong class="inventory-name truncate" title="' + esc(u.name) + '">' + esc(u.name) + '</strong>' +
+   '<span class="muted tiny inventory-sub truncate">' + A().fmtDate(u.expiry_date) + ' · ' + daysText(u.expiry_date, days) + '</span>' +
   '</div>' +
-  '<div class="inventory-side tiny muted">' + (u.reminder_enabled ? 'Alerts on' : 'Alerts off') + '</div>' +
+  '<div class="inventory-status-col">' +
+   statusBadge(u.status, days) +
+  '</div>' +
+  '<div class="inventory-score-col">' +
+   (u.reminder_enabled ? '<span class="pill-reminder on">Alerts on</span>' : '<span class="pill-reminder off">Alerts off</span>') +
+  '</div>' +
  '</li>';
 }
 
@@ -226,14 +230,15 @@ function overdueItem(p) {
  return '<li class="inventory-row">' +
   thumbForProduct(p) +
   '<div class="inventory-main">' +
-   '<div class="row between" style="gap:.4rem;">' +
-    '<strong class="truncate">' + esc(p.name) + '</strong>' +
-    A().badge("EXPIRED") +
-   '</div>' +
-   '<span class="muted tiny">' + esc(p.category) + ' · ' + A().fmtDate(p.expiry_date) +
-    ' · ' + daysText(p.expiry_date, days) + '</span>' +
+   '<strong class="inventory-name truncate" title="' + esc(p.name) + '">' + esc(p.name) + '</strong>' +
+   '<span class="muted tiny inventory-sub truncate">' + esc(p.category) + ' · ' + A().fmtDate(p.expiry_date) + ' · ' + daysText(p.expiry_date, days) + '</span>' +
   '</div>' +
-  '<div class="inventory-side">' + A().scoreChip(p.trust_score) + '</div>' +
+  '<div class="inventory-status-col">' +
+   A().badge("EXPIRED") +
+  '</div>' +
+  '<div class="inventory-score-col">' +
+   A().scoreChip(p.trust_score) +
+  '</div>' +
  '</li>';
 }
 
@@ -343,25 +348,25 @@ async function render(page) {
     '<ul class="inventory-list">' + activeHtml + '</ul>' +
    '</section>' +
 
-   '<section class="card dash-panel">' +
+   '<section class="card dash-panel narrow">' +
     '<div class="panel-head"><div><h3>Category mix</h3><p class="muted small">All saved records</p></div></div>' +
     '<div class="donut-wrap">' + donut(cats, catTotal) + '</div>' +
     '<div class="legend">' + catLegend + '</div>' +
    '</section>' +
 
-   '<section class="card dash-panel">' +
+   '<section class="card dash-panel half">' +
     '<div class="panel-head"><div><h3>Expiring soon</h3><p class="muted small">Next 30 days</p></div>' +
      '<span class="pill soon">' + upcoming.length + '</span></div>' +
     '<ul class="inventory-list compact">' + upcomingHtml + '</ul>' +
    '</section>' +
 
-   '<section class="card dash-panel">' +
+   '<section class="card dash-panel half">' +
     '<div class="panel-head"><div><h3>Overdue</h3><p class="muted small">Past expiry date</p></div>' +
      '<span class="pill exp">' + overdue.length + '</span></div>' +
     '<ul class="inventory-list compact">' + overdueHtml + '</ul>' +
    '</section>' +
 
-   '<section class="card dash-panel wide">' +
+   '<section class="card dash-panel">' +
     '<div class="panel-head"><div><h3>Expiry timeline</h3><p class="muted small">Products by expiry month</p></div></div>' +
     '<div class="bars">' + trendHtml + '</div>' +
    '</section>' +

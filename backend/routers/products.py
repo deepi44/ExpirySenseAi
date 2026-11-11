@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 
 from ..dependencies import CurrentUser, CurrentUserSettings, DbDep
 from ..models import ActivityLog, Notification, Product, ProductImage, ReminderDelivery, Scan
@@ -134,14 +135,14 @@ def list_products(
     sort: str = Query(default="expiry_asc",
                       pattern="^(expiry_asc|expiry_desc|name_asc|name_desc|category_asc|recent)$"),
     include_archived: bool = False,
-    include_expired: bool = False,
+    include_expired: bool = True,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
 ):
     # Enforce database/backend level expiry status alignment
     _sync_product_expiries(db, user.id, settings_row.expiry_soon_days, _user_today(settings_row))
 
-    stmt = select(Product).where(Product.user_id == user.id)
+    stmt = select(Product).options(selectinload(Product.images)).where(Product.user_id == user.id)
     if not include_archived:
         stmt = stmt.where(Product.archived.is_(False))
 
@@ -347,7 +348,7 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
     # Enforce database/backend level expiry status alignment
     _sync_product_expiries(db, user.id, soon, today)
 
-    all_products = db.execute(select(Product).where(
+    all_products = db.execute(select(Product).options(selectinload(Product.images)).where(
         Product.user_id == user.id, Product.archived.is_(False))).scalars().all()
     all_saved = db.execute(select(Product).where(
         Product.user_id == user.id)).scalars().all()
@@ -435,7 +436,7 @@ def dashboard(user: CurrentUser, db: DbDep, settings_row: CurrentUserSettings):
     # Recent-scans / activity feed queries are not run; the legacy fields stay in
     # the response as empty lists so older clients keep working.
     return DashboardOut(
-        total=len(active), safe=counts["SAFE"], expiring_soon=counts["EXPIRING_SOON"],
+        total=len(all_products), safe=counts["SAFE"], expiring_soon=counts["EXPIRING_SOON"],
         expired=counts["EXPIRED"], verification_required=counts["VERIFICATION_REQUIRED"],
         archived=archived, unread_notifications=unread, avg_trust_score=avg_trust,
         upcoming_reminders=upcoming_reminders,

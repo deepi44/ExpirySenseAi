@@ -23,12 +23,16 @@ class SchedulerLock:
         if self._handle is not None:
             return True
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            try:
+                self.path.write_bytes(b"\0")
+            except OSError:
+                pass
         try:
-            handle.seek(0)
-            if handle.read(1) == b"":
-                handle.write(b"\0")
-                handle.flush()
+            handle = open(self.path, "r+b")
+        except OSError:
+            handle = open(self.path, "a+b")
+        try:
             handle.seek(0)
             if os.name == "nt":
                 import msvcrt

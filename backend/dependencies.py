@@ -3,31 +3,35 @@ from __future__ import annotations
 
 from typing import Annotated
 
+import hmac
 from fastapi import Cookie, Depends, Header, HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import get_db
 from .models import User, UserSettings
-from .security import csrf_exception, get_session_user
+from .security import csrf_exception, csrf_expired_exception, get_session_user, verify_csrf_token
+from .supabase_auth import verify_supabase_token
 
 DbDep = Annotated[Session, Depends(get_db)]
 
 
-from .supabase_auth import verify_supabase_token
-
-
 def get_current_user(
+    request: Request,
     db: DbDep,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     session_token: Annotated[str | None, Cookie(alias="expirysense_session")] = None,
 ) -> User:
-    """Resolve authenticated user from Supabase Bearer JWT or legacy session cookie."""
+    """Resolve authenticated user from Supabase Bearer JWT or session cookie.
+    Enforces active account and mandatory email verification for protected resources.
+    """
+    user: User | None = None
+
     # 1. Supabase Bearer JWT check
     if authorization and authorization.lower().startswith("bearer "):
         sb_user = verify_supabase_token(authorization)
         if sb_user:
-            from sqlalchemy import select
             user = db.execute(select(User).where(User.email == sb_user.email)).scalar_one_or_none()
             if user is None:
                 # Mirror Supabase user locally for foreign key integrity
@@ -37,25 +41,50 @@ def get_current_user(
                     password_hash="supabase_auth_managed",
                     is_admin=sb_user.is_admin,
                     is_active=True,
+                    email_verified=True,
                 )
                 db.add(user)
                 db.flush()
                 db.add(UserSettings(user_id=user.id))
                 db.commit()
-            return user
         else:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or expired Supabase authentication token.",
             )
 
-    # 2. Legacy session cookie fallback
-    user, _ = get_session_user(db, session_token or "")
+    # 2. Session cookie fallback
+    if user is None:
+        user, _ = get_session_user(db, session_token or "")
+
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated. Please log in.",
         )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your account is disabled. Please contact support.",
+        )
+
+    # Mandatory Email Verification check
+    # Allow unverified users ONLY on auth verification / self-management routes
+    allowed_unverified_paths = (
+        "/api/auth/me",
+        "/api/auth/logout",
+        "/api/auth/email/send-otp",
+        "/api/auth/email/resend-otp",
+        "/api/auth/email/verify-otp",
+    )
+    req_path = request.url.path.rstrip("/")
+    if not user.email_verified and req_path not in allowed_unverified_paths:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email verification required. Please verify your email to access this resource.",
+        )
+
     return user
 
 
@@ -70,7 +99,6 @@ def get_optional_user(
     if authorization and authorization.lower().startswith("bearer "):
         sb_user = verify_supabase_token(authorization)
         if sb_user:
-            from sqlalchemy import select
             return db.execute(select(User).where(User.email == sb_user.email)).scalar_one_or_none()
         return None
     if not session_token:
@@ -114,10 +142,15 @@ def verify_csrf(
     if not header_csrf or not cookie_csrf or not secrets_compare(header_csrf, cookie_csrf):
         raise csrf_exception()
 
+    # Validate cryptographic signature and expiration of the CSRF token
+    valid, reason = verify_csrf_token(cookie_csrf)
+    if not valid:
+        if reason == "expired":
+            raise csrf_expired_exception()
+        raise csrf_exception()
+
 
 def secrets_compare(a: str, b: str) -> bool:
-    import hmac
-
     return hmac.compare_digest(a, b)
 
 

@@ -19,8 +19,7 @@ os.environ["UPLOAD_DIR"] = str(TEST_UPLOADS)
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["SMTP_ENABLED"] = "false"
 os.environ["SMTP_HOST"] = ""
-os.environ["SMS_TEST_MODE"] = "false"
-os.environ["SMS_PROVIDER"] = ""
+
 
 for suffix in ("", "-wal", "-shm"):
     Path(str(TEST_DB) + suffix).unlink(missing_ok=True)
@@ -228,9 +227,15 @@ def test_reminders_are_idempotent_and_unconfigured_email_is_honest():
     assert product.reminder_enabled is True
     db.close()
 
-    channels = client.get("/api/settings/notification-channels")
-    assert channels.status_code == 200
-    assert channels.json()["email"]["configured"] is False
+    from backend.config import settings
+    orig_smtp = settings.smtp_enabled
+    try:
+        settings.smtp_enabled = False
+        channels = client.get("/api/settings/notification-channels")
+        assert channels.status_code == 200
+        assert channels.json()["email"]["configured"] is False
+    finally:
+        settings.smtp_enabled = orig_smtp
 
     forbidden = client.post("/api/notifications/email/test",
                             json={"recipient": "someone-else@example.com"},

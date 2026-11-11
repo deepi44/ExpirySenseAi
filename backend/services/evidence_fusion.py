@@ -108,6 +108,7 @@ class AnalysisResult:
     batch_number: str = ""
     brand: str = ""
     brand_confidence: float = 0.0
+    mrp: str = ""
     extraction_score: int = 0
     field_extraction_breakdown: list[dict] = field(default_factory=list)
     variants_per_image: list[list[str]] = field(default_factory=list)
@@ -130,6 +131,7 @@ class AnalysisResult:
             "batch_number": self.batch_number,
             "brand": self.brand,
             "brand_confidence": round(self.brand_confidence, 3),
+            "mrp": self.mrp,
             "extraction_score": self.extraction_score,
             "field_extraction_breakdown": self.field_extraction_breakdown,
             "mfg_date": self.mfg_date.isoformat() if self.mfg_date else None,
@@ -686,6 +688,7 @@ def analyze_images(
         product_name_confidence=fields.name_confidence,
         batch_number=fields.batch_number,
         brand=fields.brand, brand_confidence=fields.brand_confidence,
+        mrp=fields.mrp,
         extraction_score=field_score,
         field_extraction_breakdown=field_breakdown,
         variants_per_image=variant_names,

@@ -1,4 +1,4 @@
-"""Notifications: list, unread count, mark read/all read, preferences, email test."""
+"""Notifications: list, unread count, mark read/all read, preferences, and automated reminder alerts."""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -7,8 +7,8 @@ from sqlalchemy import func, select
 from ..config import settings
 from ..dependencies import CurrentUser, CurrentUserSettings, DbDep
 from ..models import Notification, Product
-from ..schemas import EmailTestIn, EmailTestOut, NotificationListOut, NotificationOut
-from ..services.email_service import email_status, send_test_email
+from ..schemas import NotificationListOut, NotificationOut
+from ..services.email_service import email_status
 from ..services.reminder_service import process_reminders, scheduler_state
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
@@ -92,31 +92,3 @@ def run_reminders_now(user: CurrentUser, db: DbDep, settings_row: CurrentUserSet
         pass
     result = process_reminders(db)
     return {"result": result, "scheduler": dict(scheduler_state)}
-
-
-@router.post("/email/test", response_model=EmailTestOut)
-def test_email(user: CurrentUser, db: DbDep, payload: EmailTestIn | None = None):
-    st = email_status()
-    requested = ((payload.recipient if payload and payload.recipient else user.email) or "")
-    requested = requested.strip().lower()
-    allowed = {(user.email or "").strip().lower(),
-               (settings.notification_email or "").strip().lower()}
-    if requested and requested not in allowed:
-        raise HTTPException(
-            status_code=403,
-            detail="Test emails can only be sent to your own account email or the "
-                   "configured notification address.",
-        )
-    if not st["configured"]:
-        raise HTTPException(status_code=409,
-                            detail={"message": "Email not configured.",
-                                    "missing": st["missing"], "hint": st["hint"]})
-    sent, configured, message = send_test_email(requested or None)
-    if sent:
-        import time as _time
-        n = Notification(user_id=user.id, kind="email_test",
-                         title="Test email sent", body=message, level="info",
-                         dedupe_key=f"email_test:{user.id}:{int(_time.time())}")
-        db.add(n)
-        db.commit()
-    return EmailTestOut(sent=sent, configured=configured, message=message)

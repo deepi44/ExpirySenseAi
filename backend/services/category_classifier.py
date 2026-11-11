@@ -73,23 +73,30 @@ GROUPS: dict[str, dict[str, tuple[float, tuple[str, ...]]]] = {
             "oral rehydration", "ors", "folic acid", "ascorbic acid", "ferrous",
             "antacid", "antihistamine", "antibiotic", "antifungal", "antiviral",
             "analgesic", "antiseptic", "antimalarial", "antidiabetic",
+            "clindamycin", "nicotinamide", "erythromycin", "doxycycline", "tetracycline",
+            "adapalene", "tretinoin", "benzoyl peroxide", "mupirocin", "clotrimazole",
+            "ketoconazole", "miconazole", "terbinafine", "permethrin", "betamethasone",
+            "hydrocortisone", "clobetasol", "fusidic acid", "ofloxacin", "ciprofloxacin",
         )),
         # Dosage forms are decisive when they appear as a product form.
         "dosage form": (ANCHOR_WEIGHT, (
             "tablet", "tablets", "capsule", "capsules", "syrup", "suspension",
             "injection", "inhaler", "lozenge", "suppository", "medicated ointment",
             "medicated cream", "eye drops", "ear drops", "nasal drops",
+            "medicated gel", "topical gel", "oral gel", "ointment", "medicated ointment", "medicated cream", "topical", "topical solution",
         )),
         "dosage statement": (LABEL_WEIGHT, (
             "each tablet contains", "each capsule contains", "each 5 ml contains",
             "each 10 ml contains", "dosage", "dose", "dosage form",
             "schedule h", "schedule g", "rx only", "prescription", "drug licence",
             "therapeutic", "pharmacopoeia", "usp", "ip", "bp",
+            "for external use only", "d.m.f", "b.p", "i.p", "mfg. lic. no", "mfg lic",
         )),
         "symptom/use": (SUPPORT_WEIGHT, (
             "fever", "pain relief", "pain", "cough", "cold", "allergy", "infection",
             "blood pressure", "diabetes", "acidity", "constipation", "diarrhoea",
             "diarrhea", "nausea", "inflammation", "medical", "health",
+            "acne", "pimples", "skin infection", "wound", "bacterial", "antibacterial", "gel",
             # These can also be food/supplement terms: supporting evidence only.
             "vitamin", "supplement", "multivitamin", "drops", "mg", "mcg", "iu",
         )),

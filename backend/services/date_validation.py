@@ -83,7 +83,7 @@ def _parse_iso_date(text: str) -> ParsedDate | None:
 
 def _parse_month_year(text: str) -> ParsedDate | None:
     """MM/YYYY, MM-YYYY, MM.YYYY -> month precision."""
-    m = re.search(r"(?<![\d./\-])([01]?\d)[./\-]((?:19|20)\d{2})(?![\d./\-])", text)
+    m = re.search(r"(?<!\d[./\-])(?<!\d)([01]?\d)[./\-]((?:19|20)\d{2})(?![\d./\-])", text)
     if not m:
         return None
     mo, y = int(m.group(1)), int(m.group(2))
@@ -119,7 +119,7 @@ def _parse_month_name_date(text: str) -> ParsedDate | None:
 
 def _parse_short_year_date(text: str) -> ParsedDate | None:
     """DD/MM/YY and MM/YY with an explicit, flagged century assumption."""
-    m = re.search(r"(?<![\d./\-])([0-3]?\d)([./\-])([0-1]?\d)\2(\d{2})(?!\d)", text)
+    m = re.search(r"(?<!\d[./\-])(?<!\d)([0-3]?\d)([./\-])([0-1]?\d)\2(\d{2})(?!\d)", text)
     if m:
         d, sep, mo, yy = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
         y = 2000 + yy if yy <= 50 else 1900 + yy
@@ -131,7 +131,7 @@ def _parse_short_year_date(text: str) -> ParsedDate | None:
             return ParsedDate(date(y, mo, d), "day", ambiguous=True,
                               pattern=f"DD{sep}MM{sep}YY", raw=m.group(0), note=note,
                               components={"year": y, "month": mo, "day": d})
-    m = re.search(r"(?<![\d./\-])([01]?\d)([./\-])(\d{2})(?![\d./\-])", text)
+    m = re.search(r"(?<!\d[./\-])(?<!\d)([01]?\d)([./\-])(\d{2})(?![\d./\-])", text)
     if m:
         mo, yy = int(m.group(1)), int(m.group(3))
         y = 2000 + yy if yy <= 50 else 1900 + yy

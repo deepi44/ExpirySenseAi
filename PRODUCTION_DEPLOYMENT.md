@@ -72,13 +72,8 @@ SMTP_USE_TLS=true
 SMTP_FROM_EMAIL=<your app email>
 NOTIFICATION_EMAIL=<your app email>
 
-# SMS (optional — not required for core app)
-SMS_PROVIDER=
-SMS_API_KEY=
-SMS_API_SECRET=
-SMS_SENDER_ID=
-SMS_OTP_TTL_MINUTES=10
-SMS_TEST_MODE=false
+# Email OTP Verification
+EMAIL_OTP_TTL_MINUTES=10
 
 # Supabase (existing auth integration — keep current values or rotate keys)
 SUPABASE_URL=https://vvwqwmlglpflugahhmqq.supabase.co
@@ -150,7 +145,7 @@ inline in the HTML:
 - Do **not** leave `window.__EXPIRYSENSE_API_BASE__` unset in production. The
   config will throw a clear error instead of silently sending requests to the
   visitor's `localhost:8000`.
-- Do **not** put SMTP passwords, SMS API secrets, or `SECRET_KEY` in frontend
+- Do **not** put SMTP passwords or `SECRET_KEY` in frontend
   config — those are backend-only environment variables.
 
 ---
@@ -231,7 +226,5 @@ every deploy/restart. Options:
 
 - Supabase Auth production configuration (email provider, SMTP for Supabase,
   email templates) — existing Supabase keys are kept as-is.
-- SMS provider credentials — SMS is optional; the core app works with in-app
-  reminders only. Set `SMS_PROVIDER`, `SMS_API_KEY`, `SMS_API_SECRET` only if
-  you have a provider account.
+- Email SMTP credentials — email notifications and email OTP verification use SMTP. In dev mode (`SMTP_TEST_MODE=true`), verification codes are logged to console without requiring a real external SMTP provider.
 - Automated CI/CD pipelines, container images, or Kubernetes manifests.

@@ -20,8 +20,7 @@ os.environ["UPLOAD_DIR"] = str(TEST_UPLOADS)
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["SMTP_ENABLED"] = "false"
 os.environ["SMTP_HOST"] = ""
-os.environ["SMS_TEST_MODE"] = "false"
-os.environ["SMS_PROVIDER"] = ""
+
 
 for suffix in ("", "-wal", "-shm"):
     Path(str(TEST_DB) + suffix).unlink(missing_ok=True)
@@ -62,6 +61,17 @@ def _register_and_login(email_suffix: str) -> dict:
         "phone": phone,
     })
     assert r.status_code == 201, r.text
+    # Mark user email_verified in db so test can sign in
+    from backend.database import SessionLocal
+    from backend.models import User
+    _db = SessionLocal()
+    try:
+        _u = _db.query(User).filter_by(email=email).first()
+        if _u:
+            _u.email_verified = True
+            _db.commit()
+    finally:
+        _db.close()
     csrf = r.cookies.get("expirysense_csrf") or r.json().get("csrf_token")
     session_cookie = r.cookies.get("expirysense_session")
     # Login to get fresh cookies
@@ -121,6 +131,14 @@ def test_login_success_returns_session_and_user():
     client.post("/api/auth/register", json={
         "email": email, "password": "ValidPassword123!", "full_name": "Login OK", "phone": phone
     })
+    from backend.database import SessionLocal
+    from backend.models import User
+    _db = SessionLocal()
+    _u = _db.query(User).filter_by(email=email).first()
+    if _u:
+        _u.email_verified = True
+        _db.commit()
+    _db.close()
     r = client.post("/api/auth/login", json={"email": email, "password": "ValidPassword123!"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -224,6 +242,15 @@ def test_login_endpoint_accepts_json_payload():
     # GET is not allowed on login
     r_get = client.get("/api/auth/login")
     assert r_get.status_code == 405, r_get.text  # method not allowed
+    # Mark verified so login succeeds
+    from backend.database import SessionLocal
+    from backend.models import User
+    _db = SessionLocal()
+    _u = _db.query(User).filter_by(email=email).first()
+    if _u:
+        _u.email_verified = True
+        _db.commit()
+    _db.close()
     # POST with correct shape succeeds
     r_post = client.post("/api/auth/login", json={"email": email, "password": "ValidPassword123!"})
     assert r_post.status_code == 200, r_post.text

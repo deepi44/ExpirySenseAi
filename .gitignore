@@ -7,6 +7,8 @@ env/
 # Runtime data
 expirysense.db
 *.db
+*.db-shm
+*.db-wal
 backups/
 *.sql
 uploads/

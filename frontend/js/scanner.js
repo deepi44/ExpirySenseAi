@@ -126,7 +126,13 @@
   if (countEl) countEl.textContent = state.files.length + " / " + MAX_FILES + " photos selected";
   if (analyzeBtn) {
    analyzeBtn.disabled = state.busy || state.files.length === 0;
-   analyzeBtn.innerHTML = state.busy ? '<span class="spinner" style="width:18px;height:18px;border-width:2px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> Processing OCR…' : 'Run verification scan (' + state.files.length + ')';
+   if (state.busy) {
+    analyzeBtn.innerHTML = '<span class="spinner" style="width:18px;height:18px;border-width:2px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> Processing OCR &amp; Analyzing…';
+   } else if (state.files.length === 0) {
+    analyzeBtn.textContent = 'Select product photo to Analyze & Save';
+   } else {
+    analyzeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -3px; margin-right: 6px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Analyze &amp; Save Product (' + state.files.length + ')';
+   }
   }
   if (clearBtn) clearBtn.hidden = state.files.length === 0;
  }
@@ -186,7 +192,12 @@
   async function waitForScanJob(jobId, resBox) {
    for (var attempt = 0; attempt < 1800; attempt++) {
     var job = await window.Api.get("/api/scans/jobs/" + jobId);
-    if (job.status === "done" && job.result) return job.result;
+    if (job.status === "done") {
+     if (job.result) return job.result;
+     await wait(500);
+     var jobRetry = await window.Api.get("/api/scans/jobs/" + jobId);
+     if (jobRetry && jobRetry.result) return jobRetry.result;
+    }
     if (job.status === "failed") throw new Error(job.error || "The analysis failed on the server.");
     if (job.status === "cancelled") throw new Error("This scan was cancelled.");
     resBox.innerHTML = jobProgressHtml(job.progress, job.stage);
@@ -195,31 +206,45 @@
    throw new Error("Analysis is taking longer than expected. The job is still stored on the server.");
   }
 
-  function cameraPanel(host) {
+ function cameraPanel(host) {
   var box = host.querySelector("[data-camera]");
   if (!box) return;
   var supportedCam = window.Camera && window.Camera.supported();
 
   box.innerHTML =
-   '<div class="row between">' +
-    '<strong>Live Camera Scanner</strong>' +
-    '<span class="muted small">High-resolution label capture</span>' +
+   '<div class="row between" style="align-items: center; margin-bottom: .85rem;">' +
+    '<div>' +
+     '<h3 style="margin: 0; font-size: 1.15rem; font-weight: 700;">Live Camera Scanner</h3>' +
+     '<p class="muted small" style="margin: .15rem 0 0;">High-resolution label capture from device</p>' +
+    '</div>' +
+    '<span class="badge-status info">LIVE CAMERA</span>' +
    '</div>' +
    (supportedCam ? '' : '<p class="form-error">Camera API is not supported in this browser environment or requires HTTPS/localhost. Please use Browse Photos.</p>') +
    '<div class="camera-box">' +
-    '<video data-video playsinline muted hidden></video>' +
+    '<div class="camera-placeholder" data-camplaceholder>' +
+     '<div class="camera-placeholder-icon" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+       '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/>' +
+       '<circle cx="12" cy="13" r="3.5"/>' +
+      '</svg>' +
+     '</div>' +
+     '<strong style="font-size: .95rem;">Live Camera is Inactive</strong>' +
+     '<p class="muted small" style="margin: .25rem auto 0; max-width: 260px;">Click &ldquo;Open Camera&rdquo; below to start your device video stream for label scanning.</p>' +
+    '</div>' +
+    '<video data-video playsinline muted hidden class="hidden"></video>' +
     '<canvas data-shot class="hidden"></canvas>' +
    '</div>' +
    '<p data-camerr class="form-error" role="alert" hidden></p>' +
    '<div class="camera-controls">' +
     '<button class="btn primary" type="button" data-camstart ' + (supportedCam ? '' : 'disabled') + '>Open Camera</button>' +
-    '<button class="btn" type="button" data-camswitch hidden> Switch Camera</button>' +
-    '<button class="btn primary" type="button" data-capture hidden> Capture Photo</button>' +
-    '<button class="btn" type="button" data-camclose hidden>✕ Close Camera</button>' +
-    '<button class="btn" type="button" data-usephoto hidden>✓ Add Captured Photo</button>' +
-    '<button class="btn" type="button" data-retake hidden>Retake</button>' +
+    '<button class="btn hidden" type="button" data-camswitch hidden>Switch Camera</button>' +
+    '<button class="btn primary hidden" type="button" data-capture hidden>Capture Photo</button>' +
+    '<button class="btn hidden" type="button" data-usephoto hidden>✓ Add Captured Photo</button>' +
+    '<button class="btn hidden" type="button" data-retake hidden>Retake</button>' +
+    '<button class="btn hidden" type="button" data-camclose hidden>✕ Close Camera</button>' +
    '</div>';
 
+  var placeholder = box.querySelector("[data-camplaceholder]");
   var video = box.querySelector("[data-video]");
   var shot = box.querySelector("[data-shot]");
   var errEl = box.querySelector("[data-camerr]");
@@ -237,31 +262,56 @@
    errEl.hidden = !msg;
   }
 
-  function setLiveMode(isLive) {
+  function setCameraMode(mode) {
+   var isInactive = mode === "inactive";
+   var isLive = mode === "live";
+   var isCaptured = mode === "captured";
+
+   if (placeholder) {
+    placeholder.hidden = !isInactive;
+    placeholder.classList.toggle("hidden", !isInactive);
+   }
    video.hidden = !isLive;
-   btnStart.hidden = isLive;
-   btnSwitch.hidden = !isLive;
+   video.classList.toggle("hidden", !isLive);
+
+   shot.classList.toggle("hidden", !isCaptured);
+
+   btnStart.hidden = !isInactive;
+   btnStart.classList.toggle("hidden", !isInactive);
+
    btnCapture.hidden = !isLive;
-   btnClose.hidden = !isLive;
-   shot.classList.add("hidden");
-   btnUse.hidden = true;
-   btnRetake.hidden = true;
+   btnCapture.classList.toggle("hidden", !isLive);
+
+   btnSwitch.hidden = !isLive;
+   btnSwitch.classList.toggle("hidden", !isLive);
+
+   btnClose.hidden = isInactive;
+   btnClose.classList.toggle("hidden", isInactive);
+
+   btnUse.hidden = !isCaptured;
+   btnUse.classList.toggle("hidden", !isCaptured);
+
+   btnRetake.hidden = !isCaptured;
+   btnRetake.classList.toggle("hidden", !isCaptured);
   }
+
+  // Initialize state
+  setCameraMode("inactive");
 
   btnStart.addEventListener("click", async function () {
    showErr("");
    try {
     await window.Camera.start(video, window.Camera.facingMode);
-    setLiveMode(true);
+    setCameraMode("live");
    } catch (err) {
     showErr(err.message || "Failed to start camera.");
-    setLiveMode(false);
+    setCameraMode("inactive");
    }
   });
 
   btnClose.addEventListener("click", function () {
    window.Camera.stop();
-   setLiveMode(false);
+   setCameraMode("inactive");
    showErr("");
   });
 
@@ -283,12 +333,7 @@
     shot.height = cap.height;
     var ctx = shot.getContext("2d");
     ctx.drawImage(video, 0, 0);
-    shot.classList.remove("hidden");
-    video.hidden = true;
-    btnCapture.hidden = true;
-    btnSwitch.hidden = true;
-    btnUse.hidden = false;
-    btnRetake.hidden = false;
+    setCameraMode("captured");
    } catch (err) {
     showErr(err.message || "Failed to capture photo.");
    }
@@ -296,12 +341,7 @@
 
   btnRetake.addEventListener("click", function () {
    capturedBlob = null;
-   shot.classList.add("hidden");
-   video.hidden = false;
-   btnCapture.hidden = false;
-   btnSwitch.hidden = false;
-   btnUse.hidden = true;
-   btnRetake.hidden = true;
+   setCameraMode("live");
   });
 
   btnUse.addEventListener("click", function () {
@@ -312,17 +352,16 @@
    }
    var file = new File([capturedBlob], "capture-" + Date.now() + ".jpg", { type: "image/jpeg" });
    capturedBlob = null;
-   shot.classList.add("hidden");
-   btnUse.hidden = true;
-   btnRetake.hidden = true;
-   setLiveMode(true);
+   setCameraMode("inactive");
+   try { window.Camera.stop(); } catch (_) {}
    state.files.push(file);
    state.analysis = null;
    state.scanId = 0;
    state.autoSaved = false;
    renderPreviews(host);
-   paintResult(host);
-   A().toast("Photo captured and added (" + state.files.length + "/" + MAX_FILES + ").", "success");
+   A().toast("Photo captured (" + state.files.length + "/" + MAX_FILES + "). Starting automatic scan…", "info");
+   var aBtn = host.querySelector("[data-analyze]");
+   if (aBtn) setTimeout(function() { aBtn.click(); }, 150);
   });
  }
 
@@ -352,9 +391,15 @@
   if (an.analysis_ok === false) {
    analysisWarning =
     '<div class="alert error" style="margin-top: .6rem; padding: .75rem 1rem;">' +
-     '<strong>Analysis failed, photos kept.</strong> ' +
-     esc(an.error || "The OCR pipeline could not finish.") +
-     ' Retry the scan or enter the product details manually below.' +
+     '<div style="font-weight: 700; margin-bottom: .25rem;">Analysis Incomplete / Failed (Photos Preserved)</div>' +
+     '<div>' + esc(an.error || "The OCR pipeline could not finish or could not reliably detect text.") + '</div>' +
+     '<p class="muted small" style="margin: .35rem 0 .6rem;">Your uploaded photos have been kept. You can retry the verification scan or enter product details manually below.</p>' +
+     '<div class="row" style="gap: .5rem;">' +
+      '<button class="btn small primary" type="button" data-retry-scan-warn>' +
+       '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 5px;"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.85.83 6.72 2.24L21 7"/><path d="M21 3v4h-4"/></svg>' +
+       'Retry Scan' +
+      '</button>' +
+     '</div>' +
     '</div>';
   }
 
@@ -376,68 +421,218 @@
     '</div>';
   }
 
-  // Key Extracted Dates Summary Strip
-  var datesSummary =
-   '<div class="card soft" style="margin-top: .8rem; padding: .8rem 1rem;">' +
-    '<div class="grid cols-3" style="gap: .8rem;">' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Expiry Date</span><br>' +
-      '<strong style="font-size: 1.15rem; color: ' + (an.expiry_date ? 'var(--text)' : 'var(--danger)') + ';">' +
-       (an.expiry_date ? esc(an.expiry_date) : "Not Detected") +
-      '</strong><br>' +
-      '<span class="tiny muted">' + (an.derived_explanation ? esc(an.derived_explanation) : (an.expiry_date ? "Direct OCR label extraction" : "No expiry date parsed")) + '</span>' +
+  // Calculate remaining days
+  var remDays = an.days_remaining != null ? an.days_remaining : (an.expiry_date ? A().daysLeft(an.expiry_date) : null);
+  var remDaysHtml = '<span class="muted" style="font-weight: 600;">No expiry date detected</span>';
+  if (remDays != null) {
+   if (remDays < 0) {
+    remDaysHtml = '<span class="stat-value exp" style="font-size: 1.15rem; font-weight: 800; color: var(--danger);">Expired ' + Math.abs(remDays) + 'd ago</span>';
+   } else if (remDays === 0) {
+    remDaysHtml = '<span class="stat-value exp" style="font-size: 1.15rem; font-weight: 800; color: var(--danger);">Expires Today</span>';
+   } else if (remDays <= 30) {
+    remDaysHtml = '<span class="stat-value soon" style="font-size: 1.15rem; font-weight: 800; color: var(--warning);">' + remDays + ' days left (Expiring soon)</span>';
+   } else {
+    remDaysHtml = '<span class="stat-value safe" style="font-size: 1.15rem; font-weight: 800; color: var(--success);">' + remDays + ' days remaining</span>';
+   }
+  }
+
+  // All readable OCR lines for evidence inspection
+  var ocrLines = an.ocr_texts || [];
+  var readableLabelHtml = "";
+  if (ocrLines.length) {
+   readableLabelHtml =
+    '<div class="card soft" style="margin-top: .85rem; padding: .85rem 1rem;">' +
+     '<div class="row between" style="margin-bottom: .45rem; align-items: center;">' +
+      '<strong style="font-size: .95rem; display: flex; align-items: center; gap: .4rem;">' +
+       '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>' +
+       'Readable Label Information Extracted (' + ocrLines.length + ' lines)' +
+      '</strong>' +
+      '<span class="tiny muted">Real OCR Recognition</span>' +
      '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Manufacturing Date</span><br>' +
-      '<strong style="font-size: 1.15rem;">' + (an.mfg_date ? esc(an.mfg_date) : "None") + '</strong><br>' +
-      '<span class="tiny muted">' + (an.mfg_date ? "Found with MFG keyword / role" : "Optional field") + '</span>' +
+     '<div style="display: flex; flex-wrap: wrap; gap: .35rem; max-height: 160px; overflow-y: auto; padding: .2rem 0;">' +
+      ocrLines.map(function (ln) {
+       var conf = Math.round((ln.confidence || 0) * 100);
+       return '<span class="pill" style="background: var(--bg); border: 1px solid var(--border); font-size: .8rem; padding: .2rem .5rem;" title="Confidence: ' + conf + '%">' +
+        esc(ln.text) + ' <span class="tiny muted">(' + conf + '%)</span>' +
+       '</span>';
+      }).join("") +
      '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Classification Role & Format</span><br>' +
-      '<strong>' + esc(an.date_role || "Unspecified") + ' (' + esc(an.expiry_precision || "day") + ')</strong><br>' +
-      '<span class="tiny muted">' + (an.expiry_date ? "Calendar validation passed" : "Validation pending") + '</span>' +
+    '</div>';
+  }
+
+  // Real Extracted Product Details — 8-box comprehensive responsive grid
+  var productDetailsGrid =
+   '<div style="margin-top: .9rem;">' +
+    '<h4 style="margin: 0 0 .6rem; font-size: 1.02rem; font-weight: 700; display: flex; align-items: center; gap: .4rem;">' +
+     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>' +
+     'Real Extracted Product Details' +
+    '</h4>' +
+    '<div class="grid cols-4" style="gap: .75rem;">' +
+     '<!-- Card 1: Product Name & Brand -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Product Name</span><br>' +
+       '<strong style="font-size: 1.15rem; color: var(--text); word-break: break-word;">' + esc(an.product_name || "Scanned Product") + '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.brand ? 'Brand: <strong>' + esc(an.brand) + '</strong>' : (an.product_name_confidence ? Math.round(an.product_name_confidence * 100) + '% text confidence' : 'Extracted from packaging text')) +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 2: Category -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Category</span><br>' +
+       '<strong style="font-size: 1.15rem; color: var(--text);">' + esc(an.category || "Other") + '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.category_source === "default"
+        ? "No keywords — manual selection" : (an.category_needs_confirmation
+         ? "Ambiguous label — confirm below" : Math.round((an.category_confidence || 0) * 100) + "% confidence")) +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 3: Manufacturing Date (MFG) -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Manufacturing Date</span><br>' +
+       '<strong style="font-size: 1.15rem; color: ' + (an.mfg_date ? 'var(--text)' : 'var(--muted)') + ';">' +
+        (an.mfg_date ? esc(A().fmtDate(an.mfg_date)) : "Not Detected") +
+       '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.mfg_date ? "Validated with MFG keyword / prefix" : "Optional field on packaging") +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 4: Expiry Date (EXP) -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Expiry Date (EXP)</span><br>' +
+       '<strong style="font-size: 1.15rem; color: ' + (an.expiry_date ? 'var(--text)' : 'var(--danger)') + ';">' +
+        (an.expiry_date ? esc(A().fmtDate(an.expiry_date)) : "Not Detected") +
+       '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.derived_explanation ? esc(an.derived_explanation) : (an.expiry_date ? (an.expiry_precision || "day") + ' precision &middot; ' + (an.date_role || "expiry") : "No expiry date parsed")) +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 5: Batch Number -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Batch / Lot Number</span><br>' +
+       '<strong style="font-size: 1.15rem; color: var(--text);">' + (an.batch_number ? esc(an.batch_number) : "Not Detected") + '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.batch_number ? "Extracted from batch/lot stamp" : "No batch code recognized") +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 6: MRP / Price -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">MRP / Price</span><br>' +
+       '<strong style="font-size: 1.15rem; color: var(--text);">' + (an.mrp ? esc(an.mrp) : "Not Detected") + '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.mrp ? "Parsed from price pattern" : "Optional pricing on label") +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 7: Remaining Shelf Life -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Remaining Shelf Life</span><br>' +
+       remDaysHtml +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.expiry_date ? "Calculated from expiry date" : "Requires expiry date") +
+      '</div>' +
+     '</div>' +
+
+     '<!-- Card 8: Trust Score & Status -->' +
+     '<div class="card soft" style="padding: .85rem 1rem; display: flex; flex-direction: column; justify-content: space-between;">' +
+      '<div>' +
+       '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Trust Score &amp; Status</span><br>' +
+       '<strong style="font-size: 1.15rem;">' + an.trust_score + '/100 &middot; ' + esc(an.status || "Evaluated") + '</strong>' +
+      '</div>' +
+      '<div class="tiny muted" style="margin-top: .4rem;">' +
+       (an.extraction_score ? 'Evidence score: ' + an.extraction_score + '/100' : 'Multi-factor OCR evaluation') +
+      '</div>' +
      '</div>' +
     '</div>' +
+    readableLabelHtml +
    '</div>';
 
-  var fieldsSummary =
-   '<div class="card soft" style="margin-top: .6rem; padding: .8rem 1rem;">' +
-    '<div class="grid cols-3" style="gap: .8rem;">' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Category</span><br>' +
-      '<strong>' + esc(an.category || "Other") + '</strong><br>' +
-      '<span class="tiny muted">' + (an.category_source === "default"
-       ? "No reliable keyword evidence — choose manually" : (an.category_needs_confirmation
-        ? "Ambiguous label evidence — please confirm" : Math.round((an.category_confidence || 0) * 100) + "% keyword confidence")) + '</span>' +
+  var autoSaveNotice = state.autoSaved ?
+   '<div class="alert success" style="margin-top: .6rem; padding: .85rem 1.1rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem; border-left: 4px solid var(--success);">' +
+    '<div>' +
+     '<div style="font-weight: 700; font-size: 1.02rem; color: var(--success); display: flex; align-items: center; gap: .4rem;">' +
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>' +
+      'Product Automatically Saved to Your Account' +
      '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Brand</span><br>' +
-      '<strong>' + esc(an.brand || "Not detected") + '</strong><br>' +
-      '<span class="tiny muted">' + (an.brand ? "Explicit brand label found" : "Optional — add if printed") + '</span>' +
-     '</div>' +
-     '<div>' +
-      '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .04em;">Batch / Lot</span><br>' +
-      '<strong>' + esc(an.batch_number || "Not detected") + '</strong><br>' +
-      '<span class="tiny muted">' + (an.batch_number ? "Found in OCR text" : "Optional") + '</span>' +
-     '</div>' +
+     '<p class="muted small" style="margin: .25rem 0 0;">Permanent record created in database with attached photo and automated reminder schedule. You can edit any details below.</p>' +
     '</div>' +
-   '</div>';
-
-  var canAutoSave = an.trust_score >= AUTOSAVE_TRUST_THRESHOLD &&
-   an.status !== "VERIFICATION_REQUIRED" &&
-   an.expiry_date &&
-   !an.ambiguous &&
-   !an.category_needs_confirmation &&
-   an.analysis_ok !== false &&
-   !state.autoSaved;
-
-  var autoSaveNotice = canAutoSave ?
-   '<div class="alert info" style="margin-top: .6rem; padding: .75rem 1rem;">' +
-    '<strong> High-confidence scan detected.</strong> Product will be auto-saved in 3 seconds. ' +
-    '<button class="btn small" type="button" data-cancel-autosave style="margin-left: 1rem;">Cancel & Edit</button>' +
+    '<div class="row" style="gap: .5rem;">' +
+     '<a href="#/products" class="btn small primary" style="white-space: nowrap; text-decoration: none;">View in Saved Products &rarr;</a>' +
+     '<button class="btn small" type="button" data-view-in-saved style="white-space: nowrap;">View Below &darr;</button>' +
+     '<button class="btn small primary" type="button" data-scan-another style="white-space: nowrap;">+ Scan Another Product</button>' +
+    '</div>' +
    '</div>' : '';
 
+  // Resolve permanent product image or preview
+  var resultImgUrl = "";
+  if (an.image_urls && an.image_urls.length) {
+   resultImgUrl = window.Api.imageUrl(an.image_urls[0]);
+  } else if (state.imageUrls && state.imageUrls.length) {
+   resultImgUrl = window.Api.imageUrl(state.imageUrls[0]);
+  } else if (state.files && state.files.length) {
+   try { resultImgUrl = URL.createObjectURL(state.files[0]); } catch (_) {}
+  }
+
+  var imageCardHtml = resultImgUrl ?
+   '<div style="flex: 0 0 160px; max-width: 180px; text-align: center;">' +
+    '<img src="' + esc(resultImgUrl) + '" alt="' + esc(an.product_name || "Product Image") + '" style="width: 100%; max-height: 160px; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-soft); box-shadow: 0 2px 8px rgba(0,0,0,0.06);">' +
+    '<span class="tiny muted" style="display: block; margin-top: .35rem;">Product Image Preview</span>' +
+   '</div>' : '';
+
+  var heroCard =
+   '<div class="card" style="margin-bottom: 1rem; padding: 1.15rem 1.35rem; border-left: 5px solid var(--primary);">' +
+    '<div style="display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap;">' +
+     imageCardHtml +
+     '<div style="flex: 1; min-width: 250px;">' +
+      '<div style="display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; flex-wrap: wrap;">' +
+       '<div>' +
+        '<span class="badge-status ' + (an.category === 'Medicine' ? 'info' : (an.category === 'Food' ? 'safe' : 'muted')) + '" style="margin-bottom: .35rem; display: inline-block;">' + esc(an.category || "Other") + '</span>' +
+        '<h2 style="margin: 0; font-size: 1.35rem; font-weight: 800; color: var(--text);">' + esc(an.product_name || "Scanned Product") + '</h2>' +
+        (an.brand ? '<span class="small muted">Brand: <strong>' + esc(an.brand) + '</strong></span>' : '') +
+       '</div>' +
+       '<div style="text-align: right;">' +
+        '<span class="badge-status ' + esc(bannerClass) + '">' + esc(verdictLabel) + '</span>' +
+       '</div>' +
+      '</div>' +
+      '<div style="margin-top: .85rem; display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: center;">' +
+       '<div>' +
+        '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Expiry Status</span><br>' +
+        remDaysHtml +
+       '</div>' +
+       '<div style="border-left: 1px solid var(--border); padding-left: 1.25rem;">' +
+        '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Trust Score</span><br>' +
+        '<strong style="font-size: 1.2rem; color: var(--primary); font-weight: 800;">' + an.trust_score + '<span style="font-size: .85rem; color: var(--muted); font-weight: 400;">/100</span></strong>' +
+       '</div>' +
+       (state.savedProductId ?
+       '<div style="border-left: 1px solid var(--border); padding-left: 1.25rem;">' +
+        '<span class="tiny muted uppercase" style="font-weight: 700; letter-spacing: .05em;">Database Record</span><br>' +
+        '<span class="badge-status safe">✓ Saved (#' + state.savedProductId + ')</span>' +
+       '</div>' : '') +
+      '</div>' +
+     '</div>' +
+    '</div>' +
+   '</div>';
+
   var html =
+   heroCard +
    '<div class="verdict-banner ' + esc(bannerClass) + '">' +
     '<div>' +
      '<div class="verdict-text">' + esc(verdictLabel) + '</div>' +
@@ -462,8 +657,7 @@
    analysisWarning +
    verificationWarning +
    ambiguityWarning +
-   datesSummary +
-   fieldsSummary +
+   productDetailsGrid +
 
    '<div class="row between" style="margin-top: .9rem;">' +
     '<div class="row gap">' +
@@ -486,12 +680,28 @@
    });
   }
 
-  // Auto-save timer for high-confidence scans
-  if (canAutoSave) {
-   setTimeout(function () {
-    if (state.autoSaved) return;
-    autoSaveProduct(host, an);
-   }, 3000);
+  var scanAnotherBtn = box.querySelector("[data-scan-another]");
+  if (scanAnotherBtn) {
+   scanAnotherBtn.addEventListener("click", function () {
+    resetState();
+    renderPreviews(host);
+    paintResult(host);
+   });
+  }
+
+  var viewSavedBtn = box.querySelector("[data-view-in-saved]");
+  if (viewSavedBtn) {
+   viewSavedBtn.addEventListener("click", function () {
+    var pList = host.querySelector("[data-products-list]");
+    if (pList) pList.scrollIntoView({ behavior: "smooth" });
+   });
+  }
+
+  var retryWarnBtn = box.querySelector("[data-retry-scan-warn]");
+  if (retryWarnBtn) {
+   retryWarnBtn.addEventListener("click", function () {
+    startAnalysis(host);
+   });
   }
 
   box.querySelector("[data-toggleadv]").addEventListener("click", function () {
@@ -499,9 +709,9 @@
    paintResult(host);
   });
 
-  renderAdvanced(box.querySelector("[data-adv-zone]"), an);
-  renderEvidenceMap(box.querySelector("[data-evidence-zone]"), an, host);
-  renderSaveForm(box.querySelector("[data-save-zone]"), host, an);
+  try { renderAdvanced(box.querySelector("[data-adv-zone]"), an); } catch (e) { console.error("renderAdvanced failed:", e); }
+  try { renderEvidenceMap(box.querySelector("[data-evidence-zone]"), an, host); } catch (e) { console.error("renderEvidenceMap failed:", e); }
+  try { renderSaveForm(box.querySelector("[data-save-zone]"), host, an); } catch (e) { console.error("renderSaveForm failed:", e); }
  }
 
  function recommendedAction(component, isDeducted) {
@@ -657,7 +867,7 @@
     overlayEl.innerHTML = "";
 
     candidates.forEach(function (cand, cidx) {
-     if (cand.image_index !== idx || !cand.bbox || cand.bbox.length < 4) return;
+     if (!cand || cand.image_index !== idx || !Array.isArray(cand.bbox) || cand.bbox.length < 4 || !Array.isArray(cand.bbox[0]) || !Array.isArray(cand.bbox[1]) || !Array.isArray(cand.bbox[2]) || !Array.isArray(cand.bbox[3])) return;
      var pts = cand.bbox;
      var minX = Math.min(pts[0][0], pts[1][0], pts[2][0], pts[3][0]);
      var maxX = Math.max(pts[0][0], pts[1][0], pts[2][0], pts[3][0]);
@@ -882,14 +1092,22 @@
       category_confirmed: categoryConfirmed
      });
      state.autoSaved = true;
-     A().toast(res.already_saved ? "This scan was already saved." : "Product saved successfully!", "success");
-     resetState();
+     an.product_name = name;
+     an.category = category;
+     an.brand = brand;
+     an.expiry_date = expDate;
+     an.mfg_date = mfgDate;
+     if (expDate) {
+      an.days_remaining = A().daysLeft(expDate);
+     }
+     state.productsLoaded = false;
      A().refreshBell();
      renderProducts(host);
      renderAlerts(host);
      paintResult(host);
+     A().toast("Product updated successfully!", "success");
     } else {
-     await window.Api.post("/api/products", {
+     var savedProd = await window.Api.post("/api/products", {
       name: name,
       category: category,
       brand: brand,
@@ -900,12 +1118,21 @@
       trust_score: an.trust_score || 0,
       date_source: "user",
       date_role: "user" });
-     A().toast("Product saved successfully!", "success");
-     resetState();
+     state.autoSaved = true;
+     an.product_name = name;
+     an.category = category;
+     an.brand = brand;
+     an.expiry_date = expDate;
+     an.mfg_date = mfgDate;
+     if (expDate) {
+      an.days_remaining = A().daysLeft(expDate);
+     }
+     state.productsLoaded = false;
      A().refreshBell();
      renderProducts(host);
      renderAlerts(host);
      paintResult(host);
+     A().toast("Product saved successfully!", "success");
     }
    } catch (err) {
     errEl.textContent = A().errMsg(err);
@@ -957,14 +1184,16 @@
   }
  }
 
- async function loadProducts() {
-  if (state.productsLoaded) return;
+ async function loadProducts(force) {
+  if (state.productsLoaded && !force) return;
   try {
-   var r = await window.Api.get("/api/products?page_size=50&include_expired=true");
+   var r = await window.Api.get("/api/products?page_size=100&include_expired=true");
    state.products = r.items || [];
    state.productsLoaded = true;
+   state.loadError = null;
   } catch (err) {
    state.products = [];
+   state.loadError = err;
   }
  }
 
@@ -983,82 +1212,389 @@
   '</li>';
  }
 
- async function renderAlerts(host) {
-  var box = host.querySelector("[data-alerts]");
+
+ function calculateExpiryFromShelfLife(mfgStr, shelfLifeCode) {
+  if (!shelfLifeCode) return "";
+  var mfg = mfgStr ? new Date(mfgStr + "T00:00:00") : new Date();
+  if (isNaN(mfg)) mfg = new Date();
+  var num = parseInt(shelfLifeCode, 10);
+  var unit = shelfLifeCode.slice(-1);
+  var exp = new Date(mfg.getTime());
+  if (unit === "m") {
+   exp.setMonth(exp.getMonth() + num);
+  } else if (unit === "y") {
+   exp.setFullYear(exp.getFullYear() + num);
+  } else if (unit === "d") {
+   exp.setDate(exp.getDate() + num);
+  }
+  var yr = exp.getFullYear();
+  var mo = String(exp.getMonth() + 1).padStart(2, "0");
+  var da = String(exp.getDate()).padStart(2, "0");
+  return yr + "-" + mo + "-" + da;
+ }
+
+ function renderCalculator(host) {
+
+  var box = host.querySelector("[data-calculator]");
+
   if (!box) return;
-  box.innerHTML = '<div class="loading-state" style="padding: 1rem;"><div class="spinner"></div><p>Loading expiry alerts…</p></div>';
-  var d, expiredList;
+
+  var todayIST = "";
+
   try {
-   var results = await Promise.all([
-    window.Api.get("/api/products/stats/dashboard"),
-    window.Api.get("/api/products?status=EXPIRED&include_expired=true&page_size=5&sort=expiry_desc").catch(function () { return null; })
-   ]);
-   d = results[0];
-   expiredList = (results[1] && results[1].items) || [];
-  } catch (err) {
-   box.innerHTML = A().errorBox("Could not load expiry alerts. " + A().errMsg(err), true);
-   var retry = box.querySelector("[data-retry]");
-   if (retry) retry.addEventListener("click", function () { renderAlerts(host); });
-   return;
+
+   todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+
+  } catch (_) {
+
+   todayIST = new Date().toISOString().slice(0, 10);
+
   }
 
-  var upcoming = d.upcoming_reminders || [];
-  var upcomingHtml = upcoming.length ? upcoming.map(function (u) {
-   return alertItemHtml(u.name, u.expiry_date, u.category, u.days_left);
-  }).join("") : '<li class="muted small" style="padding: .5rem 0;">No products expiring within the reminder window.</li>';
 
-  var overdueHtml = expiredList.length ? expiredList.map(function (p) {
-   return alertItemHtml(p.name, p.expiry_date, p.category, p.days_remaining);
-  }).join("") : '<li class="muted small" style="padding: .5rem 0;">No overdue products.</li>';
 
   box.innerHTML =
+
    '<div class="card">' +
-    '<div class="row between">' +
-     '<div><h3 style="margin: 0;">Expiry Alerts &amp; Notification Summary</h3>' +
-      '<p class="muted small" style="margin: .2rem 0 0;">Live summary of saved products, upcoming reminders and overdue items.</p></div>' +
-     '<button class="btn small" type="button" data-alert-refresh> Refresh</button>' +
+
+    '<div style="margin-bottom: .75rem;">' +
+
+     '<h3 style="margin: 0 0 .2rem; font-size: 1.05rem; font-weight: 700;">Shelf Life Calculator</h3>' +
+
+     '<p class="muted small" style="margin: 0;">Estimate a product\u0027s expiry date from its manufacturing date and shelf life.</p>' +
+
     '</div>' +
-    '<div class="grid cols-3" style="gap: .7rem; margin-top: .8rem;">' +
-     '<div class="card soft" style="padding: .7rem;"><span class="tiny muted uppercase">Expired / Overdue</span><br><strong style="font-size: 1.3rem; color: var(--danger);">' + (d.expired || 0) + '</strong></div>' +
-     '<div class="card soft" style="padding: .7rem;"><span class="tiny muted uppercase">Expiring Soon</span><br><strong style="font-size: 1.3rem; color: var(--warning);">' + (d.expiring_soon || 0) + '</strong></div>' +
-     '<div class="card soft" style="padding: .7rem;"><span class="tiny muted uppercase">Unread Alerts</span><br><strong style="font-size: 1.3rem;">' + (d.unread_notifications || 0) + '</strong></div>' +
+
+    '<div class="grid cols-2" style="gap: .75rem; align-items: end;">' +
+
+     '<div>' +
+
+      '<label for="calc-mfg" style="font-size: .82rem; font-weight: 600; display: block; margin-bottom: .3rem;">Manufacturing Date</label>' +
+
+      '<input id="calc-mfg" type="date" value="' + todayIST + '" style="width: 100%;">' +
+
+     '</div>' +
+
+     '<div>' +
+
+      '<label for="calc-shelf" style="font-size: .82rem; font-weight: 600; display: block; margin-bottom: .3rem;">Shelf Life</label>' +
+
+      '<div style="display: flex; gap: .4rem;">' +
+
+       '<input id="calc-num" type="number" min="1" max="9999" placeholder="e.g. 18" style="flex: 1; min-width: 0;">' +
+
+       '<select id="calc-unit" style="flex: 0 0 auto;">' +
+
+        '<option value="m">Months</option>' +
+
+        '<option value="y">Years</option>' +
+
+        '<option value="d">Days</option>' +
+
+       '</select>' +
+
+      '</div>' +
+
+     '</div>' +
+
     '</div>' +
-    '<div class="grid cols-2" style="gap: 1rem; margin-top: 1rem;">' +
-     '<div><h4 style="margin: 0 0 .3rem;">Upcoming Expiries</h4><ul class="list" style="list-style: none; padding: 0; margin: 0;">' + upcomingHtml + '</ul></div>' +
-     '<div><h4 style="margin: 0 0 .3rem;">Overdue Products</h4><ul class="list" style="list-style: none; padding: 0; margin: 0;">' + overdueHtml + '</ul></div>' +
-    '</div>' +
-    '<div class="row gap" style="margin-top: .9rem;">' +
-     '<button class="btn small primary" type="button" data-run-reminders> Check &amp; Trigger Reminders Now</button>' +
-     '<button class="btn small" type="button" data-go-notifications>View All Notifications</button>' +
-    '</div>' +
+
+    '<div id="calc-result" style="margin-top: .75rem; min-height: 2rem;"></div>' +
+
    '</div>';
 
+
+
+  var mfgIn = box.querySelector("#calc-mfg");
+
+  var numIn = box.querySelector("#calc-num");
+
+  var unitIn = box.querySelector("#calc-unit");
+
+  var resultDiv = box.querySelector("#calc-result");
+
+
+
+  function runCalc() {
+
+   var code = (numIn.value || "").trim() + unitIn.value;
+
+   var exp = calculateExpiryFromShelfLife(mfgIn.value, numIn.value ? code : "");
+
+   if (!exp) { resultDiv.innerHTML = ""; return; }
+
+   var daysLeft = A().daysLeft(exp);
+
+   var status = daysLeft == null ? "" : (daysLeft < 0 ? "danger" : (daysLeft <= 30 ? "warning" : "success"));
+
+   var label = daysLeft == null ? "" : (daysLeft < 0 ? " (expired " + Math.abs(daysLeft) + "d ago)" : (daysLeft === 0 ? " (expires today)" : " (" + daysLeft + "d left)"));
+
+   resultDiv.innerHTML =
+
+    '<p class="small" style="margin: 0; padding: .45rem .6rem; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border);">' +
+
+     '<strong>Estimated Expiry:</strong> ' + A().fmtDate(exp) + '<span class="muted">' + label + '</span>' +
+
+    '</p>';
+
+  }
+
+
+
+  if (mfgIn) mfgIn.addEventListener("change", runCalc);
+
+  if (numIn) numIn.addEventListener("input", runCalc);
+
+  if (unitIn) unitIn.addEventListener("change", runCalc);
+
+ }
+
+
+
+ async function renderAlerts(host) {
+
+  var box = host.querySelector("[data-alerts]");
+
+  if (!box) return;
+
+  box.innerHTML =
+
+   '<div class="card">' +
+
+    '<div class="loading-state" style="padding: 1.5rem 0;">' +
+
+     '<div class="spinner"></div>' +
+
+     '<p style="margin: .5rem 0 0;">Loading alerts…</p>' +
+
+    '</div>' +
+
+   '</div>';
+
+
+
+  var d, expiredList;
+
+  try {
+
+   var results = await Promise.all([
+
+    window.Api.get("/api/products/stats/dashboard"),
+
+    window.Api.get("/api/products?status=EXPIRED&include_expired=true&page_size=5&sort=expiry_desc").catch(function () { return null; })
+
+   ]);
+
+   d = results[0] || {};
+
+   expiredList = (results[1] && results[1].items) || [];
+
+  } catch (err) {
+
+   box.innerHTML =
+
+    '<div class="card">' +
+
+     A().errorBox("Could not load expiry alerts. " + A().errMsg(err), true) +
+
+     '<button class="btn small" style="margin-top: .75rem;" type="button" data-alert-refresh>Retry</button>' +
+
+    '</div>';
+
+   var rb = box.querySelector("[data-alert-refresh]");
+
+   if (rb) rb.addEventListener("click", function () { renderAlerts(host); });
+
+   return;
+
+  }
+
+
+
+  var upcoming = d.upcoming_reminders || [];
+
+  var upcomingHtml = upcoming.length
+
+   ? upcoming.map(function (r) {
+
+      return alertItemHtml(r.product_name || r.name || "Unknown", r.expiry_date, r.category || "", r.days_remaining);
+
+     }).join("")
+
+   : '<li style="padding: .4rem 0; color: var(--muted);">No products expiring in the reminder window.</li>';
+
+
+
+  var overdueHtml = expiredList.length
+
+   ? expiredList.map(function (p) {
+
+      return alertItemHtml(p.name, p.expiry_date, p.category || "", p.days_remaining);
+
+     }).join("")
+
+   : '<li style="padding: .4rem 0; color: var(--muted);">No overdue products.</li>';
+
+
+
+  box.innerHTML =
+
+   '<div class="card">' +
+
+    '<div class="row between" style="align-items: center; margin-bottom: 1rem;">' +
+
+     '<div>' +
+
+      '<h3 style="margin: 0; font-size: 1.18rem; font-weight: 700;">Expiry Alerts &amp; Notification Summary</h3>' +
+
+      '<p class="muted small" style="margin: .25rem 0 0;">Live summary of saved products, upcoming reminders, and overdue items.</p>' +
+
+     '</div>' +
+
+     '<button class="btn small" type="button" data-alert-refresh>' +
+
+      '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 5px;"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.85.83 6.72 2.24L21 7"/><path d="M21 3v4h-4"/></svg>' +
+
+      'Refresh' +
+
+     '</button>' +
+
+    '</div>' +
+
+    '<div class="summary-stats-grid">' +
+
+     '<div class="summary-stat-box danger">' +
+
+      '<span class="stat-label">Expired / Overdue</span>' +
+
+      '<strong class="stat-num">' + (d.expired || 0) + '</strong>' +
+
+     '</div>' +
+
+     '<div class="summary-stat-box warning">' +
+
+      '<span class="stat-label">Expiring Soon</span>' +
+
+      '<strong class="stat-num">' + (d.expiring_soon || 0) + '</strong>' +
+
+     '</div>' +
+
+     '<div class="summary-stat-box info">' +
+
+      '<span class="stat-label">Unread Alerts</span>' +
+
+      '<strong class="stat-num">' + (d.unread_notifications || 0) + '</strong>' +
+
+     '</div>' +
+
+    '</div>' +
+
+    '<div class="grid cols-2" style="gap: 1.25rem; margin-top: 1.25rem;">' +
+
+     '<div class="card soft" style="margin: 0; display: flex; flex-direction: column;">' +
+
+      '<div class="row between" style="margin-bottom: .75rem; align-items: center;">' +
+
+       '<h4 style="margin: 0; font-size: .95rem; font-weight: 700;">Upcoming Expiries</h4>' +
+
+       '<span class="badge-status ' + (upcoming.length ? "soon" : "muted") + '">' + upcoming.length + ' active</span>' +
+
+      '</div>' +
+
+      '<ul class="list" style="list-style: none; padding: 0; margin: 0; flex: 1;">' + upcomingHtml + '</ul>' +
+
+     '</div>' +
+
+     '<div class="card soft" style="margin: 0; display: flex; flex-direction: column;">' +
+
+      '<div class="row between" style="margin-bottom: .75rem; align-items: center;">' +
+
+       '<h4 style="margin: 0; font-size: .95rem; font-weight: 700;">Overdue Products</h4>' +
+
+       '<span class="badge-status ' + (expiredList.length ? "exp" : "safe") + '">' + expiredList.length + ' overdue</span>' +
+
+      '</div>' +
+
+      '<ul class="list" style="list-style: none; padding: 0; margin: 0; flex: 1;">' + overdueHtml + '</ul>' +
+
+     '</div>' +
+
+    '</div>' +
+
+    '<div class="row between" style="margin-top: 1.25rem; align-items: center; gap: .75rem; flex-wrap: wrap;">' +
+
+     '<button class="btn small primary" type="button" data-run-reminders>' +
+
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 5px;"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>' +
+
+      'Check &amp; Trigger Reminders Now' +
+
+     '</button>' +
+
+     '<button class="btn small" type="button" data-go-notifications>' +
+
+      'View All Notifications &rarr;' +
+
+     '</button>' +
+
+    '</div>' +
+
+   '</div>';
+
+
+
   var refreshBtn = box.querySelector("[data-alert-refresh]");
+
   if (refreshBtn) refreshBtn.addEventListener("click", function () { renderAlerts(host); });
 
+
+
   var notifBtn = box.querySelector("[data-go-notifications]");
+
   if (notifBtn) notifBtn.addEventListener("click", function () { A().navigate("notifications"); });
 
+
+
   var runBtn = box.querySelector("[data-run-reminders]");
+
   if (runBtn) runBtn.addEventListener("click", async function () {
+
    runBtn.disabled = true;
+
    runBtn.textContent = "Checking products…";
+
    try {
+
     var res = await window.Api.post("/api/notifications/reminders/run", {});
+
     var created = (res.result && res.result.created) || 0;
+
     A().toast("Reminder check finished: " + created + " new alert(s).", "success");
+
     state.productsLoaded = false;
+
     A().refreshBell();
+
     await renderAlerts(host);
+
     renderProducts(host);
+
    } catch (err) {
+
     A().toast(A().errMsg(err), "error");
+
    } finally {
+
     runBtn.disabled = false;
-    runBtn.textContent = " Check & Trigger Reminders Now";
+
+    runBtn.textContent = "Check & Trigger Reminders Now";
+
    }
+
   });
+
  }
+
 
  function productCardHTML(p) {
   var days = p.days_remaining != null ? p.days_remaining : A().daysLeft(p.expiry_date);
@@ -1066,7 +1602,7 @@
   var imgHtml = "";
   if (p.images && p.images.length) {
    var firstImage = p.images[0];
-   var imageSrc = firstImage.url || window.Api.imageUrl(firstImage.id);
+   var imageSrc = firstImage.url || firstImage.id;
    imgHtml = '<div class="pcard-img-wrap"><img src="' + esc(window.Api.imageUrl(imageSrc)) + '" alt="' + esc(p.name) + '" class="pcard-img" loading="lazy"></div>';
   } else {
    var icon = p.category === "Medicine" ? "Rx" : ((p.category === "Cosmetic" || p.category === "Cosmetics") ? "C" : (p.category === "Food" ? "F" : "O"));
@@ -1101,29 +1637,57 @@
   if (!box) return;
 
   if (!state.productsLoaded) {
+   box.innerHTML = '<div class="card" style="padding: 2rem; text-align: center;"><div class="spinner" aria-hidden="true" style="margin: 0 auto .75rem;"></div><p class="muted small">Loading saved products…</p></div>';
    await loadProducts();
+  }
+
+  if (state.loadError) {
+   box.innerHTML = '<div class="card stack">' +
+    A().errorBox("Failed to load saved products: " + A().errMsg(state.loadError), false) +
+    '<button class="btn small" type="button" data-retry-load style="width: fit-content; margin-top: .5rem;">Retry Loading Products</button>' +
+   '</div>';
+   var retryBtn = box.querySelector("[data-retry-load]");
+   if (retryBtn) retryBtn.addEventListener("click", async function () {
+    state.productsLoaded = false;
+    await renderProducts(host);
+   });
+   return;
   }
 
   var items = state.products.filter(function (p) { return !p.archived; });
 
-  var header = '';
-  if (state.productsLoaded) {
-   header = '<div class="row between" style="margin-bottom: .5rem;">' +
-    '<strong>Saved Products (' + items.length + ')</strong>' +
-    '<button class="btn small" type="button" data-toggle-manual-add>' + (state.manualAddVisible ? "Hide Manual Add" : "+ Add Product Manually") + '</button>' +
-   '</div>';
-  }
+  var manualAdd = state.manualAddVisible ? renderManualAddForm() : '';
 
   var listHtml = '';
   if (items.length === 0) {
-   listHtml = '<p class="muted center">No saved products yet. Scan a product or add one manually.</p>';
+   listHtml = '<div class="empty-state-box">' +
+    '<div class="empty-state-icon" aria-hidden="true">' +
+     '<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="m7.5 4.27 9 5.15M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>' +
+      '<path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>' +
+     '</svg>' +
+    '</div>' +
+    '<strong>No saved products yet</strong>' +
+    '<p class="muted small">Scan product labels using the photo upload or live camera above, or add an item manually.</p>' +
+   '</div>';
   } else {
    listHtml = '<div class="pgrid">' + items.map(productCardHTML).join("") + '</div>';
   }
 
-  var manualAdd = state.manualAddVisible ? renderManualAddForm() : '';
-
-  box.innerHTML = header + listHtml + manualAdd;
+  box.innerHTML =
+   '<div class="card">' +
+    '<div class="row between" style="align-items: center; margin-bottom: 1rem;">' +
+     '<div>' +
+      '<h3 style="margin: 0; font-size: 1.15rem;">Saved Products (' + items.length + ')</h3>' +
+      '<p class="muted small" style="margin: .2rem 0 0;">Browse, review and manage your verified product records.</p>' +
+     '</div>' +
+     '<button class="btn small primary" type="button" data-toggle-manual-add>' +
+      (state.manualAddVisible ? "Hide Manual Add" : "+ Add Product Manually") +
+     '</button>' +
+    '</div>' +
+    manualAdd +
+    listHtml +
+   '</div>';
 
   // Bind product card actions
   box.querySelectorAll(".pcard").forEach(function (card) {
@@ -1365,9 +1929,15 @@
     '<p class="muted">Upload or capture 1-3 label photos. OCR merges the evidence into one record and computes an explainable Trust Score.</p></div>' +
    '</div>' +
 
-   '<div class="grid cols-2">' +
-    '<div class="card">' +
-     '<h3>Photo upload</h3>' +
+   '<div class="two-col">' +
+    '<div class="card" style="display:flex;flex-direction:column;">' +
+     '<div class="row between" style="align-items: center; margin-bottom: .85rem;">' +
+      '<div>' +
+       '<h3 style="margin: 0; font-size: 1.15rem; font-weight: 700;">Photo Upload</h3>' +
+       '<p class="muted small" style="margin: .15rem 0 0;">Upload 1-3 label photos (JPEG, PNG, WebP)</p>' +
+      '</div>' +
+      '<span class="badge-status safe">FILE UPLOAD</span>' +
+     '</div>' +
      '<div class="dropzone" data-dropzone>' +
       '<div class="dropzone-icon" aria-hidden="true">' +
        '<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/><circle cx="12" cy="13" r="3.5"/></svg>' +
@@ -1387,7 +1957,7 @@
      '</div>' +
      '<div class="preview-row" data-previews></div>' +
      '<div style="margin-top: 1rem;">' +
-      '<button class="btn primary block" type="button" data-analyze disabled>Run verification scan</button>' +
+      '<button class="btn primary block" type="button" data-analyze disabled>Select product photo to Analyze &amp; Save</button>' +
      '</div>' +
     '</div>' +
 
@@ -1396,6 +1966,7 @@
 
    '<div data-result style="margin-top: 1.2rem;"></div>' +
 
+   '<div data-calculator style="margin-top: 1.5rem;"></div>' +
    '<div data-alerts style="margin-top: 1.5rem;"></div>' +
 
    '<div data-products-list style="margin-top: 1.5rem;"></div>';
@@ -1407,11 +1978,138 @@
   var analyzeBtn = page.querySelector("[data-analyze]");
   var clearBtn = page.querySelector("[data-clear]");
 
+  async function startAnalysis(host) {
+   if (state.files.length === 0 || state.busy) return;
+   state.busy = true;
+   state.autoSaved = false;
+   renderPreviews(host);
+
+   var fd = new FormData();
+   state.files.forEach(function (f) {
+    fd.append("files", f, f.name);
+   });
+
+   var resBox = host.querySelector("[data-result]");
+   if (resBox) {
+    resBox.innerHTML = scanProgressHtml(0, "upload");
+    try {
+     resBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+   }
+
+   try {
+    var job = await window.Api.uploadWithProgress("/api/scans/jobs", fd, function (pct) {
+     if (resBox) resBox.innerHTML = scanProgressHtml(pct, pct >= 100 ? "analysis" : "upload");
+    });
+    if (job.image_ids) state.imageIds = job.image_ids;
+    if (job.image_urls) state.imageUrls = job.image_urls;
+    if (resBox) resBox.innerHTML = jobProgressHtml(0, "Queued");
+    var res = await waitForScanJob(job.job_id, resBox);
+    state.analysis = res;
+    state.scanId = res.scan_id || 0;
+    state.imageIds = res.image_ids || [];
+    state.imageUrls = res.image_urls || [];
+
+    // Automatic Product Saving:
+    // Backend auto-saves upon completing OCR. If already saved, update UI state immediately.
+    if (res.product_id) {
+     state.savedProductId = res.product_id;
+     state.autoSaved = true;
+     state.productsLoaded = false;
+     A().refreshBell();
+     if (window.ProductsView && typeof window.ProductsView.refresh === "function") {
+      try { await window.ProductsView.refresh(); } catch (_) {}
+     }
+     await renderProducts(host);
+     renderAlerts(host);
+     A().toast("Product analyzed & permanently saved (ID #" + res.product_id + ")!", "success");
+    } else if (res.analysis_ok !== false && state.scanId) {
+     try {
+      var autoSavePayload = {
+       name: (res.product_name || "").trim() || "Scanned Product",
+       category: res.category || "Other",
+       brand: (res.brand || "").trim(),
+       batch_number: res.batch_number || "",
+       expiry_date: res.expiry_date || null,
+       mfg_date: res.mfg_date || null,
+       notes: "Auto-saved from product scan.",
+       reminder_enabled: true,
+       date_confirmed: true,
+       category_confirmed: true
+      };
+      var saveRes = await window.Api.post("/api/scans/" + state.scanId + "/confirm", autoSavePayload);
+      state.autoSaved = true;
+      state.savedProductId = saveRes.product_id;
+      state.productsLoaded = false;
+      A().refreshBell();
+      if (window.ProductsView && typeof window.ProductsView.refresh === "function") {
+       try { await window.ProductsView.refresh(); } catch (_) {}
+      }
+      await renderProducts(host);
+      renderAlerts(host);
+      A().toast("Product analyzed & permanently saved!", "success");
+     } catch (saveErr) {
+      console.warn("Auto-save notice:", saveErr);
+      state.autoSaved = false;
+     }
+    }
+
+    // Display real analysis result with extracted details, category, dates, remaining days, and trust score
+    paintResult(host);
+    try {
+     if (resBox) resBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+
+    A().toast("Analysis complete: " + (res.status || "Evaluated") + " (" + (res.trust_score != null ? res.trust_score : "—") + "/100).", "success");
+   } catch (err) {
+    if (resBox) {
+     resBox.innerHTML =
+      '<div class="card">' +
+       '<div class="row between" style="align-items: center; margin-bottom: .6rem;">' +
+        '<h3 style="color: var(--danger); margin: 0;">Scan Analysis Failed</h3>' +
+        '<span class="badge-status exp">ERROR</span>' +
+       '</div>' +
+       A().errorBox(A().errMsg(err), false) +
+       '<p class="muted small" style="margin-top: .6rem;">Your selected photo(s) are preserved. Please verify that the label and date stamp are clearly visible, then click Retry below.</p>' +
+       '<div class="row" style="margin-top: 1rem; gap: .75rem; flex-wrap: wrap;">' +
+        '<button class="btn primary" type="button" data-retry-scan>' +
+         '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.85.83 6.72 2.24L21 7"/><path d="M21 3v4h-4"/></svg>' +
+         'Retry Verification Scan' +
+        '</button>' +
+        '<button class="btn" type="button" data-clear-failed-photos>Clear Photos &amp; Reset</button>' +
+       '</div>' +
+      '</div>';
+     var retryBtn = resBox.querySelector("[data-retry-scan]");
+     if (retryBtn) {
+      retryBtn.addEventListener("click", function () {
+       startAnalysis(host);
+      });
+     }
+     var clearFailedBtn = resBox.querySelector("[data-clear-failed-photos]");
+     if (clearFailedBtn) {
+      clearFailedBtn.addEventListener("click", function () {
+       resetState();
+       renderPreviews(host);
+       paintResult(host);
+      });
+     }
+    }
+    A().toast(A().errMsg(err), "error");
+   } finally {
+    state.busy = false;
+    renderPreviews(host);
+   }
+  }
+
   fileInput.addEventListener("change", function (e) {
    if (e.target.files && e.target.files.length) {
     var errs = addFiles(e.target.files, page);
     if (errs.length) A().toast(errs.join(" "), "error");
     fileInput.value = "";
+    if (state.files.length > 0 && errs.length === 0) {
+     A().toast("Photo loaded. Starting automatic scan…", "info");
+     analyzeBtn.click();
+    }
    }
   });
 
@@ -1438,56 +2136,20 @@
    if (e.dataTransfer && e.dataTransfer.files) {
     var errs = addFiles(e.dataTransfer.files, page);
     if (errs.length) A().toast(errs.join(" "), "error");
+    if (state.files.length > 0 && errs.length === 0) {
+     A().toast("Photo loaded. Starting automatic scan…", "info");
+     analyzeBtn.click();
+    }
    }
   });
 
-  analyzeBtn.addEventListener("click", async function () {
-   if (state.files.length === 0 || state.busy) return;
-   state.busy = true;
-   renderPreviews(page);
-
-   var fd = new FormData();
-   state.files.forEach(function (f) {
-    fd.append("files", f, f.name);
-   });
-
-   var resBox = page.querySelector("[data-result]");
-   resBox.innerHTML = scanProgressHtml(0, "upload");
-
-   try {
-    var job = await window.Api.uploadWithProgress("/api/scans/jobs", fd, function (pct) {
-     resBox.innerHTML = scanProgressHtml(pct, pct >= 100 ? "analysis" : "upload");
-    });
-    if (job.image_ids) state.imageIds = job.image_ids;
-    if (job.image_urls) state.imageUrls = job.image_urls;
-    resBox.innerHTML = jobProgressHtml(0, "Queued");
-    var res = await waitForScanJob(job.job_id, resBox);
-    state.analysis = res;
-    state.scanId = res.scan_id || 0;
-    state.imageIds = res.image_ids || [];
-    state.imageUrls = res.image_urls || [];
-    state.autoSaved = false;
-    paintResult(page);
-    await autoSaveProduct(page, res);
-    renderProducts(page);
-    renderAlerts(page);
-    A().toast("Scan complete: " + (res.status || "Evaluated") + " (" + res.trust_score + "/100).", "success");
-   } catch (err) {
-    resBox.innerHTML =
-     '<div class="card">' +
-      '<h3>Scan Failed</h3>' +
-      A().errorBox(A().errMsg(err), false) +
-      '<p class="muted small">Please verify that your photos clearly show the product label and printed date stamp.</p>' +
-     '</div>';
-    A().toast(A().errMsg(err), "error");
-   } finally {
-    state.busy = false;
-    renderPreviews(page);
-   }
+  analyzeBtn.addEventListener("click", function () {
+   startAnalysis(page);
   });
 
   renderPreviews(page);
   paintResult(page);
+  renderCalculator(page);
   renderAlerts(page);
   renderProducts(page);
  }

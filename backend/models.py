@@ -38,10 +38,13 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(120), default="")
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    # Phone number (E.164 normalised, e.g. +919876543210)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    email_otp: Mapped[str | None] = mapped_column(String(64), nullable=True)        # hashed OTP (HMAC-SHA256 hex)
+    email_otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Legacy phone fields (nullable, preserved for database backward compatibility)
     phone: Mapped[str | None] = mapped_column(String(20), nullable=True, unique=True, index=True)
     phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    phone_otp: Mapped[str | None] = mapped_column(String(64), nullable=True)        # hashed OTP (HMAC-SHA256 hex)
+    phone_otp: Mapped[str | None] = mapped_column(String(64), nullable=True)
     phone_otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -58,7 +61,7 @@ class UserSession(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
-    csrf_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    csrf_token: Mapped[str] = mapped_column(String(128), nullable=False)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     user_agent: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -273,9 +276,9 @@ class UserSettings(Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     expiry_soon_days: Mapped[int] = mapped_column(Integer, default=30)
-    reminder_days: Mapped[str] = mapped_column(String(60), default="30,15,7,3,1")
-    email_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    browser_notifications: Mapped[bool] = mapped_column(Boolean, default=False)
+    reminder_days: Mapped[str] = mapped_column(String(60), default="30,7,3,1")
+    email_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    browser_notifications: Mapped[bool] = mapped_column(Boolean, default=True)
     inapp_notifications: Mapped[bool] = mapped_column(Boolean, default=True)
     # SMS reminders: only ever sent to a verified phone number
     sms_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -283,7 +286,7 @@ class UserSettings(Base):
     sms_warning_scans: Mapped[bool] = mapped_column(Boolean, default=False)  # scan VERIFICATION_REQUIRED
     default_category: Mapped[str] = mapped_column(String(40), default="Other")
     # IANA timezone used to decide "today" for expiry status and reminders.
-    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata")
     theme: Mapped[str] = mapped_column(String(20), default="light")
     simple_mode: Mapped[bool] = mapped_column(Boolean, default=False)
     high_contrast: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -315,7 +318,7 @@ class SmsDelivery(Base):
     phone_e164: Mapped[str] = mapped_column(String(20), nullable=False)   # destination (verified only)
     message_body: Mapped[str] = mapped_column(Text, default="")            # no PII beyond phone already stored
     status: Mapped[str] = mapped_column(String(20), default="pending")    # pending|sent|failed
-    provider: Mapped[str] = mapped_column(String(30), default="")          # e.g. twilio|vonage|2factor
+    provider: Mapped[str] = mapped_column(String(30), default="")          # legacy provider log
     provider_message_id: Mapped[str] = mapped_column(String(120), default="")  # SID/message-id from API
     failure_reason: Mapped[str] = mapped_column(Text, default="")          # safe error text (no secrets)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

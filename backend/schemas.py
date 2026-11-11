@@ -42,23 +42,12 @@ class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(default="", max_length=120)
-    phone: str = Field(min_length=7, max_length=20, description="Phone number in E.164 or Indian 10-digit format")
+    phone: Optional[str] = Field(default=None, description="Optional legacy phone number")
 
     @field_validator("email")
     @classmethod
     def _lower(cls, v: str) -> str:
         return v.strip().lower()
-
-    @field_validator("phone")
-    @classmethod
-    def _validate_phone(cls, v: str) -> str:
-        from .services.sms_service import normalise_phone
-        normalised = normalise_phone(v)
-        if not normalised:
-            raise ValueError(
-                "Invalid phone number. Use E.164 format (+919876543210) or a 10-digit Indian mobile number."
-            )
-        return normalised
 
 
 class LoginIn(BaseModel):
@@ -76,6 +65,7 @@ class UserOut(ORMModel):
     email: EmailStr
     full_name: str
     is_admin: bool
+    email_verified: bool = False
     phone: Optional[str] = None
     phone_verified: bool = False
     created_at: datetime
@@ -85,6 +75,7 @@ class AuthResponse(BaseModel):
     user: UserOut
     message: str = "Logged in"
     csrf_token: str = Field(default="")
+    requires_verification: bool = False
 
 
 class ProfileUpdate(BaseModel):
@@ -92,23 +83,29 @@ class ProfileUpdate(BaseModel):
 
 
 class PhoneUpdateIn(BaseModel):
-    """Request to register / update phone number. Triggers OTP send."""
-    phone: str = Field(min_length=7, max_length=20)
-
-    @field_validator("phone")
-    @classmethod
-    def _validate(cls, v: str) -> str:
-        from .services.sms_service import normalise_phone
-        n = normalise_phone(v)
-        if not n:
-            raise ValueError(
-                "Invalid phone number. Use E.164 (+919876543210) or a 10-digit Indian mobile number."
-            )
-        return n
+    """Legacy phone update schema."""
+    phone: str = Field(default="", max_length=20)
 
 
 class OtpVerifyIn(BaseModel):
     otp: str = Field(min_length=4, max_length=8)
+    email: EmailStr | None = None
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, v: str | None) -> str | None:
+        if v:
+            return v.strip().lower()
+        return None
+
+
+class OtpResendIn(BaseModel):
+    email: EmailStr
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, v: str) -> str:
+        return v.strip().lower()
 
 
 class ForgotPasswordIn(BaseModel):
@@ -166,6 +163,13 @@ class ProductCreate(BaseModel):
             raise ValueError("Product name cannot be empty")
         return v
 
+    @field_validator("mfg_date", "expiry_date", mode="before")
+    @classmethod
+    def _coerce_date(cls, v: Any) -> Any:
+        if v == "" or v is False:
+            return None
+        return v
+
     @field_validator("category", mode="after")
     @classmethod
     def _category(cls, v: str) -> str:
@@ -192,6 +196,13 @@ class ProductUpdate(BaseModel):
     clear_dates: bool = False
     clear_mfg_date: bool = False
     clear_expiry_date: bool = False
+
+    @field_validator("mfg_date", "expiry_date", mode="before")
+    @classmethod
+    def _coerce_date_up(cls, v: Any) -> Any:
+        if v == "" or v is False:
+            return None
+        return v
 
     @field_validator("category", mode="after")
     @classmethod
@@ -334,12 +345,14 @@ class AnalyzeOut(BaseModel):
     batch_number: str = ""
     brand: str = ""
     brand_confidence: float = 0.0
+    mrp: str = ""
     extraction_score: int = 0
     field_extraction_breakdown: list[dict[str, Any]] = Field(default_factory=list)
     status: Status
     trust_score: int
     mfg_date: date | None
     expiry_date: date | None
+    days_remaining: int | None = None
     expiry_precision: str
     date_role: str
     derived_explanation: str
@@ -356,6 +369,8 @@ class AnalyzeOut(BaseModel):
     ocr_engine: str
     analysis_ok: bool = True
     error: str = ""
+    product_id: int | None = None
+    saved: bool = False
 
 
 class ScanJobOut(BaseModel):
@@ -383,6 +398,13 @@ class ConfirmScanIn(BaseModel):
     date_confirmed: bool = False
     # True when the user explicitly confirms a category the classifier flagged as ambiguous.
     category_confirmed: bool = False
+
+    @field_validator("mfg_date", "expiry_date", mode="before")
+    @classmethod
+    def _coerce_date_scan(cls, v: Any) -> Any:
+        if v == "" or v is False:
+            return None
+        return v
 
     @field_validator("category", mode="after")
     @classmethod
@@ -471,11 +493,11 @@ class SettingsOut(BaseModel):
     email_reminders_enabled: bool
     browser_notifications: bool
     inapp_notifications: bool
-    sms_reminders_enabled: bool
-    sms_expiry_alert: bool
-    sms_warning_scans: bool
+    sms_reminders_enabled: bool = False
+    sms_expiry_alert: bool = False
+    sms_warning_scans: bool = False
     default_category: str
-    timezone: str = "UTC"
+    timezone: str = "Asia/Kolkata"
     theme: str
     simple_mode: bool
     high_contrast: bool
@@ -534,14 +556,7 @@ class SettingsUpdate(BaseModel):
         return value
 
 
-class EmailTestOut(BaseModel):
-    sent: bool
-    configured: bool
-    message: str
-
-
-class EmailTestIn(BaseModel):
-    recipient: EmailStr | None = None
+# Real user notifications only (test email removed)
 
 
 class SystemStatusOut(BaseModel):
@@ -553,7 +568,7 @@ class SystemStatusOut(BaseModel):
     scheduler: dict[str, Any]
     ocr: dict[str, Any]
     email: dict[str, Any]
-    sms: dict[str, Any]
+    sms: Optional[dict[str, Any]] = None
     product_count: int
     server_time: datetime
 

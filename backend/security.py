@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHashError
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,65 @@ from .models import User, UserSession
 
 # Argon2id — maintained, memory-hard password hashing.
 _hasher = PasswordHasher(time_cost=2, memory_cost=64 * 1024, parallelism=2, hash_len=32, salt_len=16)
+
+
+def is_cookie_secure(request: Request | None = None) -> bool:
+    """Determine whether cookies must have the Secure attribute."""
+    if settings.cookie_secure or settings.is_production:
+        return True
+    if request is not None:
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme).lower()
+        if proto == "https":
+            return True
+    return False
+
+
+def generate_csrf_token(expires_in_hours: int | None = None) -> str:
+    """Generate a cryptographically signed CSRF token with an embedded expiration timestamp.
+
+    Format: {random_entropy}.{expiry_timestamp}.{signature} (length = 60 chars)
+    """
+    import time
+    ttl = (expires_in_hours if expires_in_hours is not None else settings.csrf_token_ttl_hours) * 3600
+    expiry_ts = int(time.time()) + ttl
+    entropy = secrets.token_urlsafe(18)  # 24 chars
+    payload = f"{entropy}.{expiry_ts}"
+    sig = hmac.new(settings.secret_key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{payload}.{sig}"
+
+
+def verify_csrf_token(token: str) -> tuple[bool, str]:
+    """Validate token signature and expiration.
+
+    Returns:
+        (True, "valid") if signed and unexpired.
+        (True, "legacy") if valid legacy format (un-timestamped >= 32 chars).
+        (False, "expired") if expiration timestamp is in the past.
+        (False, "invalid_signature" | "malformed") otherwise.
+    """
+    import time
+    if not token or not isinstance(token, str):
+        return False, "missing"
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        if len(token.strip()) >= 32:
+            return True, "legacy"
+        return False, "malformed"
+    entropy, expiry_str, sig = parts
+    try:
+        expiry_ts = int(expiry_str)
+    except ValueError:
+        return False, "invalid_timestamp"
+
+    if int(time.time()) > expiry_ts:
+        return False, "expired"
+
+    payload = f"{entropy}.{expiry_str}"
+    expected_sig = hmac.new(settings.secret_key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    if not hmac.compare_digest(sig, expected_sig):
+        return False, "invalid_signature"
+
+    return True, "valid"
 
 
 def hash_password(password: str) -> str:
@@ -44,9 +103,9 @@ def hash_token(token: str) -> str:
 
 
 def create_session(db: Session, user: User, user_agent: str = "") -> tuple[str, str]:
-    """Create a DB-backed session. Returns (raw_session_token, csrf_token)."""
+    """Create a DB-backed session with signed, expiring CSRF token. Returns (raw_session_token, csrf_token)."""
     raw_token = secrets.token_urlsafe(32)
-    csrf_token = secrets.token_urlsafe(32)
+    csrf_token = generate_csrf_token(settings.session_hours)
     session = UserSession(
         token_hash=hash_token(raw_token),
         csrf_token=csrf_token,
@@ -120,6 +179,13 @@ def csrf_exception() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="CSRF validation failed. Refresh the page and try again.",
+    )
+
+
+def csrf_expired_exception() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="CSRF token has expired. Please refresh the page and try again.",
     )
 
 

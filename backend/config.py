@@ -24,11 +24,20 @@ class Settings(BaseSettings):
     extra_cors_origins: str = ""
     docs_enabled: bool = True
 
+    environment: str = "development"
+    enforce_https: bool = False
+
     secret_key: str = "dev-only-secret-change-me"
     session_hours: int = 72
     cookie_secure: bool = False
     cookie_name: str = "expirysense_session"
     csrf_cookie_name: str = "expirysense_csrf"
+    csrf_token_ttl_hours: int = 12
+    cookie_samesite: str = "lax"
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() in ("production", "prod")
 
     admin_email: str = ""
     admin_password: str = ""
@@ -46,7 +55,7 @@ class Settings(BaseSettings):
 
     scheduler_enabled: bool = True
     scheduler_interval_minutes: int = 15
-    reminder_offset_days: str = "30,15,7,3,1"
+    reminder_offset_days: str = "30,7,3,1"
     default_expiry_soon_days: int = 30
     archive_policy_days: int = 30
 
@@ -59,13 +68,9 @@ class Settings(BaseSettings):
     # Sender address. Falls back to SMTP_USERNAME, then NOTIFICATION_EMAIL.
     smtp_from_email: str = ""
     notification_email: str = ""
+    smtp_test_mode: bool = False
 
-    sms_provider: str = ""          # twilio | vonage | 2factor | (empty = disabled)
-    sms_api_key: str = ""           # Twilio: Account SID; Vonage: API key; 2Factor: API key
-    sms_api_secret: str = ""        # Twilio: Auth Token; Vonage: API secret; 2Factor: (not used)
-    sms_sender_id: str = "ExpirySn" # Twilio: +E164 number; 2Factor: 6-char alphanumeric sender ID
-    sms_otp_ttl_minutes: int = 10   # OTP expiry window
-    sms_test_mode: bool = False     # When True: log SMS instead of sending (dev only)
+    email_otp_ttl_minutes: int = 5   # Email OTP expiry window (minutes)
 
     # Supabase Configuration
     supabase_url: str = "https://vvwqwmlglpflugahhmqq.supabase.co"

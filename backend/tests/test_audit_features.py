@@ -1,8 +1,8 @@
-"""Focused verification test suite for ExpirySense AI Audit:
-- Mandatory Phone Number validation, normalisation and uniqueness
-- Phone OTP verification lifecycle, rate-limiting and honest provider reporting
+"""Verification test suite for ExpirySense AI:
+- Email registration (phone is optional, email required)
+- Email OTP verification lifecycle, hashing, expiry, rate-limiting
 - Secure Forgot Password, timed token verification and session revocation
-- SMS notification preferences, idempotency and honest provider status
+- Email notification preferences, channel status and reminder processing
 """
 from __future__ import annotations
 
@@ -23,10 +23,8 @@ TEST_UPLOADS = Path("test_audit_uploads").resolve()
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB.as_posix()}"
 os.environ["UPLOAD_DIR"] = str(TEST_UPLOADS)
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["SMTP_ENABLED"] = "false"
-os.environ["SMTP_HOST"] = ""
-os.environ["SMS_TEST_MODE"] = "false"
-os.environ["SMS_PROVIDER"] = ""
+os.environ["SMTP_ENABLED"] = "true"
+os.environ["SMTP_TEST_MODE"] = "true"
 
 for suffix in ("", "-wal", "-shm"):
     Path(str(TEST_DB) + suffix).unlink(missing_ok=True)
@@ -34,15 +32,23 @@ for suffix in ("", "-wal", "-shm"):
 from backend.main import app
 from backend.config import settings
 from backend.database import Base, SessionLocal, engine
-from backend.models import User, UserSettings, Notification, SmsDelivery, ReminderDelivery
+from backend.models import User, UserSettings, Notification, ReminderDelivery
 from backend.security import (
     generate_password_reset_token, verify_password_reset_token,
     hash_password, verify_password
 )
-from backend.services import sms_service
+from backend.services import email_service
 from backend.services.reminder_service import process_reminders
 
 client = TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def _mock_email_provider():
+    from unittest.mock import patch
+    with patch("backend.services.email_service.email_configured", return_value=True), \
+         patch("backend.services.email_service._send", return_value=(True, "Email accepted by test SMTP mock.")):
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -57,60 +63,36 @@ def _setup_teardown_db():
             child.unlink(missing_ok=True)
 
 
-def _unique_phone() -> str:
-    # 10 digits starting with 9
-    return f"+919{int(uuid.uuid4().int % 1000000000):09d}"
-
-
-def test_mandatory_phone_validation():
-    """Verify registration requires a valid phone number and rejects malformed/empty numbers."""
+def test_registration_email_required_phone_optional():
+    """Verify registration requires a valid email and password; phone is optional."""
     uid = uuid.uuid4().hex[:8]
-    email = f"phone_val_{uid}@example.com"
+    email = f"user_{uid}@example.com"
 
-    # 1. Missing phone -> 422
-    r_empty = client.post("/api/auth/register", json={
-        "email": email, "password": "ValidPassword123!", "full_name": "Test User"
-    })
-    assert r_empty.status_code == 422
-
-    # 2. Invalid/letters phone -> 422
-    r_invalid = client.post("/api/auth/register", json={
-        "email": email, "password": "ValidPassword123!", "full_name": "Test User",
-        "phone": "not-a-phone"
-    })
-    assert r_invalid.status_code == 422
-
-    # 3. Valid Indian 10-digit phone -> normalized to +91... and succeeds
-    phone_10 = f"98{int(uuid.uuid4().int % 100000000):08d}"
+    # 1. Registration without phone succeeds
     r_ok = client.post("/api/auth/register", json={
-        "email": email, "password": "ValidPassword123!", "full_name": "Test User",
-        "phone": phone_10
+        "email": email, "password": "ValidPassword123!", "full_name": "Email Only User"
     })
     assert r_ok.status_code == 201
     user_data = r_ok.json()["user"]
-    assert user_data["phone"].startswith("+91")
-    assert user_data["phone_verified"] is False
+    assert user_data["email"] == email
+    assert user_data.get("email_verified") is False
+    assert user_data.get("phone") is None
 
-    # 4. Duplicate phone -> 409
-    dup_email = f"phone_dup_{uid}@example.com"
-    r_dup_phone = client.post("/api/auth/register", json={
-        "email": dup_email, "password": "ValidPassword123!", "full_name": "Other User",
-        "phone": user_data["phone"]
+    # 2. Duplicate email -> 409
+    r_dup = client.post("/api/auth/register", json={
+        "email": email, "password": "ValidPassword123!", "full_name": "Duplicate User"
     })
-    assert r_dup_phone.status_code == 409
-    assert "phone" in r_dup_phone.text.lower()
+    assert r_dup.status_code == 409
+    assert "email" in r_dup.text.lower()
 
 
-def test_phone_otp_lifecycle_and_provider_reporting():
-    """Verify OTP sending, provider reporting when not configured, and OTP verification."""
+def test_email_otp_lifecycle_and_verification():
+    """Verify email OTP generation, HMAC storage, verification, and replay protection."""
     uid = uuid.uuid4().hex[:8]
     email = f"otp_user_{uid}@example.com"
-    phone = _unique_phone()
 
-    # Register user
     r_reg = client.post("/api/auth/register", json={
-        "email": email, "password": "ValidPassword123!", "full_name": "OTP User",
-        "phone": phone
+        "email": email, "password": "ValidPassword123!", "full_name": "OTP User"
     })
     assert r_reg.status_code == 201
     cookies = {
@@ -118,54 +100,57 @@ def test_phone_otp_lifecycle_and_provider_reporting():
         "expirysense_csrf": r_reg.cookies.get("expirysense_csrf") or r_reg.json().get("csrf_token")
     }
 
-    # 1. When SMS provider is NOT configured and test mode is False:
-    orig_mode = settings.sms_test_mode
-    orig_provider = settings.sms_provider
-    try:
-        settings.sms_provider = ""
-        settings.sms_test_mode = False
+    # 1. Registration automatically dispatches initial OTP; verify HMAC hash in DB
+    db = SessionLocal()
+    u = db.query(User).filter(User.email == email).first()
+    assert u.email_otp is not None
+    assert len(u.email_otp) == 64
+    assert u.email_verified is False
+    db.close()
 
-        r_otp_fail = client.post("/api/auth/phone/send-otp", json={"phone": phone}, cookies=cookies)
-        assert r_otp_fail.status_code == 503
-        assert "SMS is not configured" in r_otp_fail.text
+    # 2. Immediate resend within 60s -> 429 rate limit cooldown
+    r_cooldown = client.post("/api/auth/email/send-otp", json={}, cookies=cookies)
+    assert r_cooldown.status_code == 429
 
-        # 2. When in SMS_TEST_MODE (safe dev/testing mode without real SMS):
-        settings.sms_test_mode = True
-        r_otp_ok = client.post("/api/auth/phone/send-otp", json={"phone": phone}, cookies=cookies)
-        assert r_otp_ok.status_code == 200
+    # 3. Simulate cooldown elapsed (advance timestamp so >60s elapsed)
+    db = SessionLocal()
+    u = db.query(User).filter(User.email == email).first()
+    u.email_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=8)
+    db.commit()
+    db.close()
 
-        # Retrieve user and verify OTP hash is stored, not plaintext
-        db = SessionLocal()
-        u = db.query(User).filter(User.email == email).first()
-        assert u.phone_otp is not None
-        assert len(u.phone_otp) == 64  # SHA-256 HMAC hex digest
-        assert u.phone_verified is False
-        db.close()
+    r_send = client.post("/api/auth/email/send-otp", json={}, cookies=cookies)
+    assert r_send.status_code == 200
+    assert "Verification code sent" in r_send.json()["message"]
 
-        # 3. Wrong OTP -> 400
-        r_verify_bad = client.post("/api/auth/phone/verify-otp", json={"otp": "000000"}, cookies=cookies)
-        assert r_verify_bad.status_code == 400
+    # 3. Wrong OTP -> 400
+    r_verify_bad = client.post("/api/auth/email/verify-otp", json={"otp": "000000"}, cookies=cookies)
+    assert r_verify_bad.status_code == 400
 
-        # 4. Generate matching OTP to verify
-        test_otp = "849201"
-        db = SessionLocal()
-        u = db.query(User).filter(User.email == email).first()
-        u.phone_otp = sms_service.hash_otp(test_otp)
-        u.phone_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-        db.commit()
-        db.close()
+    # 4. Generate matching test OTP
+    test_otp = "739102"
+    db = SessionLocal()
+    u = db.query(User).filter(User.email == email).first()
+    u.email_otp = email_service.hash_otp(test_otp)
+    u.email_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    db.commit()
+    db.close()
 
-        r_verify_ok = client.post("/api/auth/phone/verify-otp", json={"otp": test_otp}, cookies=cookies)
-        assert r_verify_ok.status_code == 200
-        assert r_verify_ok.json()["phone_verified"] is True
+    # 5. Successful verification
+    r_verify_ok = client.post("/api/auth/email/verify-otp", json={"otp": test_otp}, cookies=cookies)
+    assert r_verify_ok.status_code == 200
+    assert r_verify_ok.json()["email_verified"] is True
 
-        # 5. OTP cannot be re-used (single use)
-        r_reuse = client.post("/api/auth/phone/verify-otp", json={"otp": test_otp}, cookies=cookies)
-        assert r_reuse.status_code == 400
+    # Check database state
+    db = SessionLocal()
+    u = db.query(User).filter(User.email == email).first()
+    assert u.email_verified is True
+    assert u.email_otp is None  # cleared on successful verify
+    db.close()
 
-    finally:
-        settings.sms_test_mode = orig_mode
-        settings.sms_provider = orig_provider
+    # 6. Replay protection: cannot reuse already verified OTP
+    r_reuse = client.post("/api/auth/email/verify-otp", json={"otp": test_otp}, cookies=cookies)
+    assert r_reuse.status_code == 400
 
 
 def test_forgot_password_and_token_recovery():
@@ -174,12 +159,10 @@ def test_forgot_password_and_token_recovery():
     email = f"recover_user_{uid}@example.com"
     old_pw = "OldPassword123!"
     new_pw = "NewSecurePassword456!"
-    phone = _unique_phone()
 
     # Register user
     r_reg = client.post("/api/auth/register", json={
-        "email": email, "password": old_pw, "full_name": "Recover User",
-        "phone": phone
+        "email": email, "password": old_pw, "full_name": "Recover User"
     })
     assert r_reg.status_code == 201
 
@@ -233,15 +216,13 @@ def test_forgot_password_and_token_recovery():
     assert r_login_new.status_code == 200
 
 
-def test_sms_settings_and_reminder_idempotency():
-    """Verify user SMS preferences persist and reminder service avoids duplicate sends."""
+def test_email_settings_and_notification_channels():
+    """Verify notification channels endpoint reports email status and no SMS channel."""
     uid = uuid.uuid4().hex[:8]
-    email = f"sms_pref_{uid}@example.com"
-    phone = _unique_phone()
+    email = f"pref_user_{uid}@example.com"
 
     r_reg = client.post("/api/auth/register", json={
-        "email": email, "password": "ValidPassword123!", "full_name": "Pref User",
-        "phone": phone
+        "email": email, "password": "ValidPassword123!", "full_name": "Channel User"
     })
     assert r_reg.status_code == 201
     cookies = {
@@ -249,19 +230,24 @@ def test_sms_settings_and_reminder_idempotency():
         "expirysense_csrf": r_reg.cookies.get("expirysense_csrf") or r_reg.json().get("csrf_token")
     }
 
-    # 1. Update settings with SMS preferences
+    # 1. Query notification channels - should only have email, no sms
+    r_chan = client.get("/api/settings/notification-channels", cookies=cookies)
+    assert r_chan.status_code == 200
+    channels = r_chan.json()
+    assert "email" in channels
+    assert "sms" not in channels
+    assert channels["email"]["recipient"] == email
+
+    # 2. Update settings with email reminder preferences
     r_patch = client.patch("/api/settings", json={
-        "sms_reminders_enabled": True,
-        "sms_expiry_alert": True,
-        "sms_warning_scans": True
+        "email_reminders_enabled": True,
+        "inapp_notifications": True
     }, cookies=cookies, headers={"X-CSRF-Token": cookies["expirysense_csrf"]})
     assert r_patch.status_code == 200
     s_data = r_patch.json()
-    assert s_data["sms_reminders_enabled"] is True
-    assert s_data["sms_expiry_alert"] is True
-    assert s_data["sms_warning_scans"] is True
+    assert s_data["email_reminders_enabled"] is True
 
-    # 2. Verify reminder processing does NOT send SMS if phone is unverified
+    # 3. Verify reminder processing executes cleanly
     db = SessionLocal()
     result = process_reminders(db)
     assert isinstance(result, dict)
