@@ -122,7 +122,7 @@ async function checkBrowserNotifications() {
     try {
      var notif = new Notification(n.title, {
       body: n.body,
-      icon: "/favicon.ico",
+      icon: "assets/apple-touch-icon.png",
       tag: n.dedupe_key || ("notif-" + n.id)
      });
      notif.onclick = function () {
