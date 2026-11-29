@@ -24,7 +24,43 @@
  }
 
  function _stripTrailingSlash(url) {
-  return String(url || "").replace(/\/$/, "");
+  return String(url || "").trim().replace(/\/+$/, "");
+ }
+
+ function _validateConfiguredOrigin(rawUrl, env) {
+  var cleaned = _stripTrailingSlash(rawUrl);
+  if (!cleaned) return "";
+
+  var parsed;
+  try {
+   parsed = new URL(cleaned);
+  } catch (_) {
+   throw new Error(
+    "ExpirySense AI configuration error: Invalid API base URL \"" + cleaned + "\". " +
+    "Provide a valid origin such as https://api.example.com."
+   );
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+   throw new Error(
+    "ExpirySense AI configuration error: API base URL must use HTTPS in production."
+   );
+  }
+
+  if (!env.isLocalhost) {
+   if (_isLocalhost(parsed.hostname) || parsed.hostname === "0.0.0.0") {
+    throw new Error(
+     "ExpirySense AI configuration error: Localhost API URLs are not allowed in production."
+    );
+   }
+   if (parsed.protocol !== "https:") {
+    throw new Error(
+     "ExpirySense AI configuration error: Production API base URL must use HTTPS (got " + parsed.protocol + "//)."
+    );
+   }
+  }
+
+  return _stripTrailingSlash(parsed.origin + parsed.pathname);
  }
 
  function detectEnvironment() {
@@ -47,18 +83,19 @@
   * instead of sending requests to the visitor's localhost.
   */
  function resolveApiBase() {
+  var env = detectEnvironment();
+
   // 1. Runtime override (set by hosting platform / CI before scripts load)
-  if (window.__EXPIRYSENSE_API_BASE__) {
-   return _stripTrailingSlash(window.__EXPIRYSENSE_API_BASE__);
+  if (typeof window.__EXPIRYSENSE_API_BASE__ === "string" && window.__EXPIRYSENSE_API_BASE__.trim()) {
+   return _validateConfiguredOrigin(window.__EXPIRYSENSE_API_BASE__, env);
   }
 
   // 2. Build/deploy-time attribute on the api-config script tag
   var scriptEl = document.querySelector("script[data-api-base]");
-  if (scriptEl && scriptEl.getAttribute("data-api-base")) {
-   return _stripTrailingSlash(scriptEl.getAttribute("data-api-base"));
+  var attrBase = scriptEl ? (scriptEl.getAttribute("data-api-base") || "").trim() : "";
+  if (attrBase) {
+   return _validateConfiguredOrigin(attrBase, env);
   }
-
-  var env = detectEnvironment();
 
   // 3. Same-origin: frontend served by the backend itself (port 8000)
   if (env.isSameOriginPort8000) {

@@ -32,17 +32,44 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Verify Frontend Entry Point
+      - name: Verify and Stage Frontend Files
+        env:
+          EXPIRYSENSE_API_BASE: ${{ vars.EXPIRYSENSE_API_BASE }}
         run: |
           if [ ! -f frontend/index.html ]; then
             echo "ERROR: frontend/index.html not found"
             exit 1
           fi
+          mkdir -p _site
+          cp -R frontend/. _site/
+          touch _site/.nojekyll
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          raw = (os.environ.get("EXPIRYSENSE_API_BASE") or "").strip().rstrip("/")
+          target = Path("_site/js/runtime-config.js")
+          if raw:
+              parsed = urlsplit(raw)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  raise SystemExit(f"ERROR: EXPIRYSENSE_API_BASE must be an HTTPS origin (got: {raw!r})")
+              if parsed.hostname in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+                  raise SystemExit(f"ERROR: EXPIRYSENSE_API_BASE cannot target localhost (got: {raw!r})")
+              origin = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+              target.write_text(f"window.__EXPIRYSENSE_API_BASE__ = {json.dumps(origin)};\n", encoding="utf-8")
+              print(f"Configured runtime API base origin: {origin}")
+          else:
+              print("WARNING: GitHub Actions variable EXPIRYSENSE_API_BASE is not set. "
+                    "Frontend will display configuration error until a production HTTPS backend URL is configured.")
+          PY
 
       - name: Upload Frontend Files
         uses: actions/upload-pages-artifact@v4
         with:
-          path: frontend
+          path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment

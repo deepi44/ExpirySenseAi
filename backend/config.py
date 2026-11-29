@@ -87,13 +87,25 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
+        from urllib.parse import urlsplit
+
+        def _normalize_origin(raw: str) -> str:
+            cleaned = raw.strip().rstrip("/")
+            if not cleaned:
+                return ""
+            parsed = urlsplit(cleaned)
+            if parsed.scheme and parsed.netloc:
+                return f"{parsed.scheme}://{parsed.netloc}"
+            return cleaned
+
         defaults = [
+            "https://deepi44.github.io",
             "http://127.0.0.1:5500", "http://localhost:5500",
             "http://127.0.0.1:8000", "http://localhost:8000",
             "http://127.0.0.1:3000", "http://localhost:3000",
         ]
-        origins = [self.frontend_origin.strip().rstrip("/")]
-        origins += [o.strip().rstrip("/") for o in self.extra_cors_origins.split(",") if o.strip()]
+        origins = [_normalize_origin(self.frontend_origin)]
+        origins += [_normalize_origin(o) for o in self.extra_cors_origins.split(",") if o.strip()]
         origins += defaults
         return list(dict.fromkeys([o for o in origins if o]))
 
