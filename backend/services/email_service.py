@@ -364,6 +364,7 @@ def send_reminder_email(
 
     logger.info("Preparing reminder email (offset=%d, days_left=%d) for user %s", offset, days_left, to)
 
+
     body = (
         f"Hello {user_name},\n\n"
         f"This is an automated real-time expiry notification from ExpirySense AI.\n\n"
